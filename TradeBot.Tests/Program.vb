@@ -18,6 +18,7 @@ Imports PortfolioCripto
             Run("RestartExecutionSettingsRoundTrip", AddressOf TestRestartExecutionSettingsRoundTrip)
             Run("DuplicateOrderIntentGuard", AddressOf TestDuplicateOrderIntentGuard)
             Run("GridEntryRiskAtFill", AddressOf TestGridEntryRiskAtFill)
+            Run("GridSignalDoesNotWaitForOtherStrategies", AddressOf TestGridConfirmationIsolation)
             Run("EmergencyRecoveryRequiresClosedCandle", AddressOf TestEmergencyRecovery)
             Run("DelayedExitUsesOwnSymbol", AddressOf TestDelayedExitUsesOwnSymbol)
             Run("ReplayOrdersMultiAssetTicks", AddressOf TestReplayOrdersMultiAssetTicks)
@@ -26,6 +27,7 @@ Imports PortfolioCripto
             Run("WalkForwardSeparatesCarriedTrades", AddressOf TestWalkForwardSeparatesCarriedTrades)
             Run("GridPartialBrakeKeepsLevelsAndCashConsistent", AddressOf TestGridPartialBrakeKeepsLevelsAndCashConsistent)
             Run("GridStopUsesRecordedTradesAndFillBook", AddressOf TestRecordedGridStop)
+            Run("PartialExitFeesUseAllocatedCostBasis", AddressOf TestTradeFeeBreakdown)
             Run("GridDelayedTargetClosesOnlyOnce", AddressOf TestGridDelayedTargetClosesOnlyOnce)
             Run("HistoricalBitcoinFlushUsesReplayClock", AddressOf TestHistoricalBitcoinFlushUsesReplayClock)
             Run("BacktestKeepsPaperState", AddressOf TestBacktestKeepsPaperState)
@@ -155,6 +157,32 @@ Imports PortfolioCripto
             Assert(SpotTradeBotEngine.GridEntryRejection(signal, 100.1D, 0.001D, config) IsNot Nothing, "fill acima do risco aceito")
             signal.TakeProfitPrice = 102D
             Assert(SpotTradeBotEngine.GridEntryRejection(signal, 100D, 0.001D, config) IsNot Nothing, "taxas ignoradas no retorno")
+            signal.StopPrice = 98.5D
+            signal.TakeProfitPrice = 102.25D
+            signal.GridTargetCeiling = 104D
+            Assert(SpotTradeBotEngine.GridEntryRejection(signal, 100.2D, 0.003D, config, 0.002D) Is Nothing,
+                   "o alvo deveria acomodar os custos dentro da faixa")
+            Dim cost = 100.2D * 1.003D
+            Dim factor = 0.997D * 0.998D
+            Assert(signal.TakeProfitPrice > 102.25D AndAlso
+                   Math.Abs(signal.TakeProfitPrice * factor - cost - (cost - 98.5D * factor)) < 0.00000001D,
+                   "o alvo recalculado deveria cobrir 1R líquido")
+            signal.GridTargetCeiling = 102.5D
+            Assert(SpotTradeBotEngine.GridEntryRejection(signal, 100.2D, 0.003D, config, 0.002D) IsNot Nothing,
+                   "o alvo fora da faixa deveria bloquear a compra")
+        End Sub
+
+        Private Sub TestGridConfirmationIsolation()
+            Dim engine As New SpotTradeBotEngine(persistRuns:=False)
+            Dim config As New SpotBotConfiguration With {
+                .CombinationMode = SpotBotCombinationMode.MinimumConfirmations, .RequiredConfirmations = 2}
+            Dim signal As New SpotBotStrategySignal With {
+                .Strategy = SpotBotStrategyKind.GridAdaptive, .Direction = SpotBotSignalDirection.Buy,
+                .GridManaged = True, .Confidence = 1D, .GridTargetCeiling = 105D}
+            Dim combined = DirectCast(GetType(SpotTradeBotEngine).GetMethod("CombineSignals", PrivateInstance).
+                Invoke(engine, {"TEST", 100D, DateTime.UtcNow, New List(Of SpotBotStrategySignal) From {signal}, config}), SpotBotSignal)
+            Assert(combined IsNot Nothing AndAlso combined.Confirmations = 1 AndAlso combined.GridTargetCeiling = 105D,
+                   "o Grid isolado nunca deve esperar por um segundo sinal externo")
         End Sub
 
         Private Sub TestEmergencyRecovery()
@@ -339,7 +367,7 @@ Imports PortfolioCripto
             Try
                 File.WriteAllLines(csv, {"Symbol;CapturedAtUtc;BidPrice;AskPrice;BidDepthQuote;AskDepthQuote",
                     "PENDLE;2026-11-23T01:00:23.100Z;1.87;1.88;10000;10000",
-                    "PENDLE;2026-11-23T01:00:53.900Z;1.85;1.86;10000;10000"})
+                    "PENDLE;2026-11-23T01:00:53.900Z;1.85;1.86;9000;10000"})
                 Dim ticks As SpotBotPricePoint() = {
                     New SpotBotPricePoint(start.AddMilliseconds(14231), 1.91D, volume:=100D),
                     New SpotBotPricePoint(start.AddMilliseconds(23768), 1.88D, volume:=100D),
@@ -357,9 +385,21 @@ Imports PortfolioCripto
                        "o OHLC disparou o stop antes do negócio real")
                 Assert(trade.ClosedAtUtc = ticks(3).TimestampUtc AndAlso trade.ExitPrice = 1.85D AndAlso
                        result.AggregateStopTicks = 4, "o fill deve usar o primeiro negócio após a latência e seu livro")
+                Assert(trade.StopObservation.BidDepthQuote = 10000D AndAlso trade.StopObservation.BookAgeMs = 668,
+                       "profundidade e idade do livro no disparo incorretas")
+                Assert(trade.ExitReferencePrice = 1.86D AndAlso trade.ExitBid = 1.85D AndAlso
+                       trade.ExitBidDepthQuote = 9000D AndAlso trade.ExitBookAgeMs = 63,
+                       "a execução deve registrar um snapshot diferente do disparo")
             Finally
                 File.Delete(csv)
             End Try
+        End Sub
+
+        Private Sub TestTradeFeeBreakdown()
+            Dim closedLot As New SpotBotSimulationTrade With {
+                .Quantity = 25D, .EntryPrice = 2D, .CostBasis = 50.15D, .GrossProceeds = 50.5D, .Fees = 0.1515D}
+            Assert(closedLot.EntryFee = 0.15D AndAlso closedLot.TotalFees = 0.3015D,
+                   "taxas devem corresponder à quantidade fechada da posição")
         End Sub
 
         Private Sub TestGridDelayedTargetClosesOnlyOnce()
@@ -398,6 +438,10 @@ Imports PortfolioCripto
             engine.RunDeterministicBacktest(candles)
             Dim pauseUntil = CDate(GetType(SpotTradeBotEngine).GetField("_bitcoinFlushPausedUntilUtc", PrivateInstance).GetValue(engine))
             Assert(pauseUntil = start.AddMinutes(61).AddTicks(-1), $"vencimento histórico incorreto: {pauseUntil:O}")
+            Dim isBlocked = GetType(SpotTradeBotEngine).GetMethod("IsBitcoinProtectionBlockingEntriesLocked", PrivateInstance)
+            Assert(CBool(isBlocked.Invoke(engine, {pauseUntil.AddSeconds(-1)})), "o flush deveria pausar novas entradas")
+            Assert(Not CBool(isBlocked.Invoke(engine, {pauseUntil})), "um flush comum não deve ficar preso esperando confirmação diária")
+
         End Sub
         Private Sub TestBacktestKeepsPaperState()
             Dim opened = New DateTime(2025, 1, 1, 0, 0, 0, DateTimeKind.Utc)

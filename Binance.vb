@@ -1414,7 +1414,8 @@ Public Class Binance
 
     End Function
 
-    Private Function GetSpotAssets(account As JObject) As Dictionary(Of String, Decimal)
+    Private Function GetSpotAssets(account As JObject,
+                                   Optional availableAssets As Dictionary(Of String, Decimal) = Nothing) As Dictionary(Of String, Decimal)
 
         Dim ativos As New Dictionary(Of String, Decimal)(
         StringComparer.OrdinalIgnoreCase)
@@ -1434,6 +1435,7 @@ Public Class Binance
                 CultureInfo.InvariantCulture)
 
             Dim qtd As Decimal = free + locked
+            If availableAssets IsNot Nothing AndAlso free > 0D Then availableAssets(asset) = free
 
             If qtd > 0D Then
                 ativos(asset) = qtd
@@ -1780,13 +1782,14 @@ Public Class Binance
     ''' Retorna somente os saldos da conta Spot.
     ''' O saldo da carteira Futures não deve entrar no grid Spot nem no Caixa.
     ''' </summary>
-    Public Async Function BINANCE_GetSpotAssetsFull() As Task(Of Dictionary(Of String, Decimal))
+    Public Async Function BINANCE_GetSpotAssetsFull(
+        Optional availableAssets As Dictionary(Of String, Decimal) = Nothing) As Task(Of Dictionary(Of String, Decimal))
         Dim spotAccount = Await BINANCE_GetSpotAccountAsync()
         If spotAccount Is Nothing Then
             Return New Dictionary(Of String, Decimal)(StringComparer.OrdinalIgnoreCase)
         End If
 
-        Return GetSpotAssets(spotAccount)
+        Return GetSpotAssets(spotAccount, availableAssets)
     End Function
 
     Public Async Function BINANCE_GetCoinsInfo(Optional symbol As String = "") As Task(Of Object)

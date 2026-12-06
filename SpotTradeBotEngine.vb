@@ -25,6 +25,8 @@ Public NotInheritable Class SpotTradeBotEngine
     Private ReadOnly _bitcoinDailyCandleHistory As New List(Of SpotBotPricePoint)()
     Private ReadOnly _lastSignals As New Dictionary(Of String, DateTime)(StringComparer.OrdinalIgnoreCase)
     Private ReadOnly _lastExits As New Dictionary(Of String, DateTime)(StringComparer.OrdinalIgnoreCase)
+    Private ReadOnly _gridEntryDiagnostics As New Dictionary(Of String, Long)(StringComparer.Ordinal)
+    Private ReadOnly _gridDiagnosticMinute As New Dictionary(Of (String, String), Long)()
     Private ReadOnly _gridEmergencyExits As New Dictionary(Of String, DateTime)(StringComparer.OrdinalIgnoreCase)
     Private ReadOnly _gridRecoveryEntryPrices As New Dictionary(Of String, Decimal)(StringComparer.OrdinalIgnoreCase)
     Private ReadOnly _gridConsecutiveStops As New Dictionary(Of String, Integer)(StringComparer.OrdinalIgnoreCase)
@@ -991,7 +993,7 @@ Public NotInheritable Class SpotTradeBotEngine
     End Sub
 
     Private Function IsBitcoinProtectionBlockingEntriesLocked(timestampUtc As DateTime) As Boolean
-        If _bitcoinCrisisActive OrElse Not _bitcoinReversalConfirmed Then Return True
+        If _configuration.BitcoinCrisisProtectionEnabled AndAlso (_bitcoinCrisisActive OrElse Not _bitcoinReversalConfirmed) Then Return True
 
         Dim timedPauseActive = _bitcoinFlushPausedUntilUtc > timestampUtc AndAlso
                                (_configuration.BitcoinFlushProtectionEnabled OrElse
@@ -1262,16 +1264,11 @@ Public NotInheritable Class SpotTradeBotEngine
             If flushDetected Then
                 Dim wasPaused = status.IsPaused
                 Dim pauseMinutes = Math.Max(1D, _configuration.BitcoinFlushPauseMinutes)
-                _bitcoinFlushPausedUntilUtc = If(
-                    _bitcoinFlushPausedUntilUtc > nowUtc,
-                    _bitcoinFlushPausedUntilUtc,
-                    nowUtc).AddMinutes(CDbl(pauseMinutes))
+                Dim nextPauseUntil = nowUtc.AddMinutes(CDbl(pauseMinutes))
+                If nextPauseUntil > _bitcoinFlushPausedUntilUtc Then _bitcoinFlushPausedUntilUtc = nextPauseUntil
                 status.IsPaused = True
                 status.PauseUntilUtc = _bitcoinFlushPausedUntilUtc
                 status.NewFlushDetected = Not wasPaused
-                If _bitcoinReversalConfirmed Then
-                    BeginBitcoinReversalTrackingLocked(Nothing)
-                End If
                 status.Reason =
                     $"flush BTC: queda {status.DropPercent:0.##}%/{status.CandleDropPercent:0.##}% " &
                     $"com volume {status.VolumeRatio:0.##}x; novas entradas pausadas até " &
@@ -1469,16 +1466,10 @@ Public NotInheritable Class SpotTradeBotEngine
                                  _bitcoinDailyLastPauseUtc.AddMinutes(CDbl(pauseMinutes)) <= nowUtc
             If canExtendPause Then
                 Dim wasPaused = _bitcoinFlushPausedUntilUtc > nowUtc
-                _bitcoinFlushPausedUntilUtc = If(
-                    _bitcoinFlushPausedUntilUtc > nowUtc,
-                    _bitcoinFlushPausedUntilUtc,
-                    nowUtc).AddMinutes(CDbl(pauseMinutes))
+                Dim nextPauseUntil = nowUtc.AddMinutes(CDbl(pauseMinutes))
+                If nextPauseUntil > _bitcoinFlushPausedUntilUtc Then _bitcoinFlushPausedUntilUtc = nextPauseUntil
                 _bitcoinDailyLastPauseUtc = nowUtc
                 status.NewFlushDetected = Not wasPaused
-            End If
-
-            If _bitcoinReversalConfirmed Then
-                BeginBitcoinReversalTrackingLocked(currentCandle)
             End If
 
             status.IsPaused = _bitcoinFlushPausedUntilUtc > nowUtc
@@ -1801,6 +1792,34 @@ Public NotInheritable Class SpotTradeBotEngine
                 End If
                 If strategySignal IsNot Nothing Then
                     strategySignals.Add(strategySignal)
+                    If kind = SpotBotStrategyKind.GridAdaptive Then
+                        Dim diagnostic As String = Nothing
+                        If bitcoinFlushPaused Then
+                            diagnostic = "Proteção BTC"
+                        ElseIf strategySignal.Direction = SpotBotSignalDirection.Hold Then
+                            Dim reason = strategySignal.Reason
+                            If reason.Contains("histórico") OrElse reason.Contains("aguardando candles") Then
+                                diagnostic = "Histórico insuficiente"
+                            ElseIf reason.Contains("stop dinâmico") Then
+                                diagnostic = "Stop dinâmico"
+                            ElseIf reason.Contains("suporte próximo") Then
+                                diagnostic = "Suporte próximo"
+                            ElseIf reason.Contains("filtro macro 1h") Then
+                                diagnostic = "Filtro macro 1h"
+                            ElseIf reason.Contains("rompimento da faixa") Then
+                                diagnostic = "Rompimento da faixa"
+                            ElseIf reason.Contains("pausada") Then
+                                diagnostic = "Regime 15m"
+                            Else
+                                diagnostic = "Sem gatilho de entrada"
+                            End If
+                        End If
+                        If diagnostic IsNot Nothing Then
+                            SyncLock _sync
+                                RecordGridDiagnosticLocked(normalizedSymbol, observedAt, diagnostic)
+                            End SyncLock
+                        End If
+                    End If
                 End If
             End If
         Next
@@ -1842,6 +1861,7 @@ Public NotInheritable Class SpotTradeBotEngine
                 Dim previousSignalAt As DateTime
                 cooldownBlocked = cooldownBlocked OrElse
                                   (_lastSignals.TryGetValue(cooldownKey, previousSignalAt) AndAlso
+                                  observedAt >= previousSignalAt AndAlso
                                   observedAt - previousSignalAt < configurationSnapshot.Cooldown
                                   )
 
@@ -1856,16 +1876,11 @@ Public NotInheritable Class SpotTradeBotEngine
                 End If
 
                 If Not cooldownBlocked AndAlso signal.Direction = SpotBotSignalDirection.Buy AndAlso signal.GridManaged Then
-                    Dim emergencyUtc As DateTime
-                    If configurationSnapshot.GridStrongEmergencyReentry AndAlso signal.GridBuyLevel > 0D AndAlso
-                       _gridEmergencyExits.TryGetValue(normalizedSymbol, emergencyUtc) Then
-                        cooldownBlocked = Not HasEmergencyRecovery(valueZoneM5PriceSnapshot.LastOrDefault(), emergencyUtc,
-                                                                  observedAt, signal.GridBuyLevel, price)
-                    End If
                     Dim blockedUntilUtc As DateTime
                     If _gridBlockedUntilUtc.TryGetValue(normalizedSymbol, blockedUntilUtc) Then
                         If observedAt < blockedUntilUtc Then
                             cooldownBlocked = True
+                            RecordGridDiagnosticLocked(normalizedSymbol, observedAt, "Pausa após stops")
                             Dim consecutiveStops = 0
                             _gridConsecutiveStops.TryGetValue(normalizedSymbol, consecutiveStops)
                             Debug.WriteLine($"[GRID V2] Reentrada bloqueada em {normalizedSymbol}: {consecutiveStops} stops consecutivos; bloqueio até {blockedUntilUtc.ToLocalTime():yyyy-MM-dd HH:mm:ss}.")
@@ -1874,14 +1889,25 @@ Public NotInheritable Class SpotTradeBotEngine
                         End If
                     End If
 
-                    Dim recoveryEntryPrice As Decimal
-                    If Not cooldownBlocked AndAlso _gridRecoveryEntryPrices.TryGetValue(normalizedSymbol, recoveryEntryPrice) Then
-                        If IsGridRecoveryConfirmed(price, rsiPriceSnapshot, recoveryEntryPrice) Then
-                            _gridRecoveryEntryPrices.Remove(normalizedSymbol)
-                        Else
-                            cooldownBlocked = True
-                            Debug.WriteLine($"[GRID V2] Reentrada bloqueada em {normalizedSymbol}: aguardando recuperação confirmada após stop.")
+                    If Not cooldownBlocked Then
+                        Dim emergencyUtc As DateTime
+                        Dim recoveryEntryPrice As Decimal
+                        If configurationSnapshot.GridStrongEmergencyReentry AndAlso signal.GridBuyLevel > 0D AndAlso
+                           _gridEmergencyExits.TryGetValue(normalizedSymbol, emergencyUtc) Then
+                            cooldownBlocked = Not HasEmergencyRecovery(valueZoneM5PriceSnapshot.LastOrDefault(), emergencyUtc,
+                                                                      observedAt, signal.GridBuyLevel, price)
+                            If Not cooldownBlocked Then
+                                _gridEmergencyExits.Remove(normalizedSymbol)
+                                _gridRecoveryEntryPrices.Remove(normalizedSymbol)
+                            End If
+                        ElseIf _gridRecoveryEntryPrices.TryGetValue(normalizedSymbol, recoveryEntryPrice) Then
+                            If IsGridRecoveryConfirmed(price, rsiPriceSnapshot) Then
+                                _gridRecoveryEntryPrices.Remove(normalizedSymbol)
+                            Else
+                                cooldownBlocked = True
+                            End If
                         End If
+                        If cooldownBlocked Then RecordGridDiagnosticLocked(normalizedSymbol, observedAt, "Recuperação após stop")
                     End If
                 End If
 
@@ -1912,6 +1938,7 @@ Public NotInheritable Class SpotTradeBotEngine
                                 cooldownBlocked = True
                                 _simulationLastAction = $"FILTRO entrada bloqueada {normalizedSymbol}: {profitGateReason} " &
                                                          $"(posições livres: {freePositions})"
+                                If signal.GridBuyLevel > 0D Then RecordGridDiagnosticLocked(normalizedSymbol, observedAt, "Lucro das posições abertas")
                                 Debug.WriteLine($"[FILTRO LUCRO] {_simulationLastAction}")
                             End If
                         End If
@@ -1963,6 +1990,7 @@ Public NotInheritable Class SpotTradeBotEngine
 
         Dim executionSignal = acceptedSignal
         SyncLock _sync
+            If bitcoinFlushPaused OrElse riskBrakeBlocked Then _backtestPendingEntries.Remove(normalizedSymbol)
             executionSignal = PrepareBacktestSignalForExecutionLocked(
                 normalizedSymbol,
                 observedAt,
@@ -1972,6 +2000,7 @@ Public NotInheritable Class SpotTradeBotEngine
         Dim completedTrades As New List(Of SpotBotSimulationTrade)()
         Dim automaticExit As Boolean
         Dim stopAdjusted As Boolean
+        Dim buyFilled As Boolean
         Dim simulationSnapshot = ApplySimulation(
             normalizedSymbol,
             price,
@@ -1981,6 +2010,7 @@ Public NotInheritable Class SpotTradeBotEngine
             completedTrades,
             automaticExit,
             stopAdjusted,
+            buyFilled,
             rsiPriceSnapshot,
             gridRegimeM15PriceSnapshot,
             candleVolume,
@@ -2032,6 +2062,10 @@ Public NotInheritable Class SpotTradeBotEngine
 
         If automaticExit Then
             acceptedSignal = Nothing
+        ElseIf buyFilled Then
+            acceptedSignal = executionSignal
+        ElseIf acceptedSignal IsNot Nothing AndAlso acceptedSignal.Direction = SpotBotSignalDirection.Buy AndAlso acceptedSignal.SimulationOnly Then
+            acceptedSignal = Nothing
         End If
 
         If acceptedSignal Is Nothing Then Return Nothing
@@ -2042,10 +2076,9 @@ Public NotInheritable Class SpotTradeBotEngine
 
     Private Shared Function IsGridRecoveryConfirmed(
         currentPrice As Decimal,
-        m1Candles As IReadOnlyList(Of SpotBotPricePoint),
-        previousEntryPrice As Decimal) As Boolean
+        m1Candles As IReadOnlyList(Of SpotBotPricePoint)) As Boolean
 
-        If currentPrice <= 0D OrElse previousEntryPrice <= 0D OrElse
+        If currentPrice <= 0D OrElse
            m1Candles Is Nothing OrElse m1Candles.Count < 3 Then
             Return False
         End If
@@ -2055,13 +2088,10 @@ Public NotInheritable Class SpotTradeBotEngine
         Dim beforePrevious = m1Candles(m1Candles.Count - 3)
         If latest Is Nothing OrElse previous Is Nothing OrElse beforePrevious Is Nothing Then Return False
 
-        ' A recuperação exige três fechamentos ascendentes, candle atual de
-        ' alta, preço acima da entrada que sofreu stop e cotação atual sem
-        ' perder o último fechamento confirmado.
+        ' A recuperação é avaliada pela estrutura atual do mercado.
         If Not latest.IsBullish OrElse
            latest.Close <= previous.Close OrElse
            previous.Close <= beforePrevious.Close OrElse
-           latest.Close <= previousEntryPrice OrElse
            currentPrice < latest.Close Then
             Return False
         End If
@@ -2092,6 +2122,10 @@ Public NotInheritable Class SpotTradeBotEngine
 
         Dim delaySeconds = Math.Max(0, _configuration.SimulationExecutionDelaySeconds)
         If delaySeconds <= 0 Then Return acceptedSignal
+        If acceptedSignal IsNot Nothing AndAlso acceptedSignal.Direction = SpotBotSignalDirection.Sell Then
+            _backtestPendingEntries.Remove(symbol)
+            Return acceptedSignal
+        End If
 
         Dim executionSignal As SpotBotSignal = Nothing
         Dim pending As PendingBacktestEntry = Nothing
@@ -2099,7 +2133,8 @@ Public NotInheritable Class SpotTradeBotEngine
            pending IsNot Nothing AndAlso
            pending.DueAtUtc <= observedAt Then
             _backtestPendingEntries.Remove(symbol)
-            executionSignal = pending.Signal
+            Dim maximumGap = TimeSpan.FromSeconds(Math.Max(60L, CLng(delaySeconds) * 2L))
+            If observedAt - pending.DueAtUtc <= maximumGap Then executionSignal = pending.Signal
             If executionSignal IsNot Nothing Then
                 ' O preço de entrada é resolvido no ponto em que o atraso
                 ' termina, em vez de reutilizar a cotação antiga do sinal.
@@ -2109,17 +2144,13 @@ Public NotInheritable Class SpotTradeBotEngine
 
         If acceptedSignal IsNot Nothing AndAlso
            acceptedSignal.Direction = SpotBotSignalDirection.Buy Then
-            If Not _backtestPendingEntries.ContainsKey(symbol) Then
+            If executionSignal Is Nothing AndAlso Not _backtestPendingEntries.ContainsKey(symbol) Then
                 _backtestPendingEntries(symbol) = New PendingBacktestEntry With {
                     .Signal = acceptedSignal,
                     .QueuedAtUtc = observedAt,
                     .DueAtUtc = observedAt.AddSeconds(delaySeconds)}
                 _simulationLastAction = $"BACKTEST: entrada {symbol} aguardando {delaySeconds}s de latência"
             End If
-        ElseIf acceptedSignal IsNot Nothing AndAlso executionSignal Is Nothing Then
-            ' Saídas e stops continuam imediatos; o atraso modela somente a
-            ' chegada da ordem de entrada.
-            executionSignal = acceptedSignal
         End If
 
         Return executionSignal
@@ -2134,6 +2165,7 @@ Public NotInheritable Class SpotTradeBotEngine
         completedTrades As List(Of SpotBotSimulationTrade),
         ByRef automaticExit As Boolean,
         ByRef stopAdjusted As Boolean,
+        ByRef buyFilled As Boolean,
         gridClosedCandles As IReadOnlyList(Of SpotBotPricePoint),
         gridTrendCandles As IReadOnlyList(Of SpotBotPricePoint),
         Optional candleVolume As Decimal = 0D,
@@ -2272,8 +2304,10 @@ Public NotInheritable Class SpotTradeBotEngine
                         Dim feeRate = GetSimulationFeeRate(configuration)
                         Dim marketEntryPrice = If(signal.EntryPrice > 0D, signal.EntryPrice, price)
                         Dim executionPrice = ApplySimulationEntrySlippage(marketEntryPrice, configuration, gridClosedCandles, _activeExecutionSnapshot)
-                        Dim rejection = GridEntryRejection(signal, executionPrice, feeRate, configuration)
+                        Dim exitDrag = If(signal.GridBuyLevel > 0D, EstimateGridExitDrag(configuration, gridClosedCandles), 0D)
+                        Dim rejection = GridEntryRejection(signal, executionPrice, feeRate, configuration, exitDrag)
                         If rejection IsNot Nothing Then
+                            RecordGridDiagnosticLocked(symbol, timestampUtc, If(rejection.Contains("stop"), "Stop no fill", "Alvo líquido fora da faixa"))
                             _simulationLastAction = $"FILTRO Grid {symbol}: {rejection}"
                             Return BuildSimulationSnapshotLocked(configuration)
                         End If
@@ -2347,6 +2381,9 @@ Public NotInheritable Class SpotTradeBotEngine
                                 End If
                                 _simulationPositions(symbol) = position
                                 If signal.GridBuyLevel > 0D Then _gridEmergencyExits.Remove(symbol)
+                                buyFilled = True
+                                signal.Price = executionPrice
+                                signal.TimestampUtc = timestampUtc
                                 _simulationQuoteBalance -= notional + fee
                                 _simulationLastAction = $"COMPRA simulada {symbol}: {position.Quantity:0.########} @ {price:0.########}"
                             End If
@@ -2413,6 +2450,9 @@ Public NotInheritable Class SpotTradeBotEngine
                                     timestampUtc))
                                 RefreshGridAggregateLocked(position)
                                 If signal.GridBuyLevel > 0D Then _gridEmergencyExits.Remove(symbol)
+                                buyFilled = True
+                                signal.Price = executionPrice
+                                signal.TimestampUtc = timestampUtc
                                 _simulationQuoteBalance -= notional + fee
                                 _simulationLastAction = $"COMPRA grid nível {position.GridLevelCount} {symbol}: {addedQuantity:0.########} @ {price:0.########}"
                             End If
@@ -2830,18 +2870,48 @@ Public NotInheritable Class SpotTradeBotEngine
                candle.Low <= buyLevel AndAlso candle.Close > buyLevel AndAlso price > candle.High
     End Function
 
+    Friend Shared Function EstimateGridExitDrag(configuration As SpotBotConfiguration,
+                                                 candles As IReadOnlyList(Of SpotBotPricePoint)) As Decimal
+        Return Math.Min(0.99D, (CalculateSimulationSlippagePercent(configuration, candles) +
+                               Math.Max(0D, configuration.SimulationSpreadPercent) / 2D) / 100D)
+    End Function
+
+    Friend Shared Function MinimumNetGridTarget(entry As Decimal, stopPrice As Decimal, fee As Decimal, exitDrag As Decimal) As Decimal
+        Dim netExitFactor = (1D - fee) * (1D - exitDrag)
+        If netExitFactor <= 0D Then Return Decimal.MaxValue
+        Return 2D * entry * (1D + fee) / netExitFactor - stopPrice
+    End Function
+
     Friend Shared Function GridEntryRejection(signal As SpotBotSignal, fill As Decimal, fee As Decimal,
-                                              configuration As SpotBotConfiguration) As String
+                                              configuration As SpotBotConfiguration, Optional exitDrag As Decimal = 0D) As String
         If signal.GridBuyLevel <= 0D Then Return Nothing
         If fill <= 0D OrElse signal.StopPrice <= 0D OrElse signal.StopPrice >= fill Then Return "stop inválido no fill"
         Dim distance = (fill - signal.StopPrice) / fill * 100D
         If distance > configuration.GridV2MaximumStopPercent Then Return $"distância ao stop {distance:0.###}% acima do limite"
-        Dim cost = fill * (1D + fee)
-        Dim risk = cost - signal.StopPrice * (1D - fee)
-        Dim reward = signal.TakeProfitPrice * (1D - fee) - cost
-        If reward < risk Then Return "alvo planejado oferece menos de 1R líquido após taxas"
+
+        Dim minimumTarget = MinimumNetGridTarget(fill, signal.StopPrice, fee, exitDrag)
+        Dim target = Math.Max(signal.TakeProfitPrice, minimumTarget)
+        If signal.GridTargetCeiling > 0D Then
+            If target > signal.GridTargetCeiling Then
+                Return $"alvo acima da faixa do Grid (necessário {target:G8}, máximo {signal.GridTargetCeiling:G8})"
+            End If
+            signal.TakeProfitPrice = target
+        ElseIf minimumTarget > signal.TakeProfitPrice Then
+            Return "alvo planejado oferece menos de 1R líquido após taxas"
+        End If
         Return Nothing
     End Function
+
+    Private Sub RecordGridDiagnosticLocked(symbol As String, timestampUtc As DateTime, reason As String)
+        Dim minute = timestampUtc.Ticks \ TimeSpan.TicksPerMinute
+        Dim key = (symbol, reason)
+        Dim previousMinute As Long
+        If _gridDiagnosticMinute.TryGetValue(key, previousMinute) AndAlso previousMinute >= minute Then Return
+        _gridDiagnosticMinute(key) = minute
+        Dim count As Long
+        _gridEntryDiagnostics.TryGetValue(reason, count)
+        _gridEntryDiagnostics(reason) = count + 1
+    End Sub
 
     Private Shared Function CreateGridLevel(
         entryPrice As Decimal,
@@ -3205,6 +3275,7 @@ Public NotInheritable Class SpotTradeBotEngine
                                   If(exitReason.Equals("REGIME_REDUCE", StringComparison.OrdinalIgnoreCase),
                                      "REGIME redução",
                                      If(exitReason.Equals("TEMPO_REDUCE", StringComparison.OrdinalIgnoreCase), "TEMPO redução", exitReason)))))
+        CaptureTradeExitBook(completedTrade, price, timestampUtc, _activeExecutionSnapshot)
         completedTrade.StopObservation = observation
         _simulationLastAction = $"{actionText} simulado {symbol}: P/L {tradePnl:+0.00;-0.00;0.00} USDT"
         If observation IsNot Nothing Then
@@ -3381,7 +3452,6 @@ Public NotInheritable Class SpotTradeBotEngine
         _riskBrakePeakEquity = Math.Max(_riskBrakePeakEquity, equity)
 
         If _riskBrakeState = SpotBotRiskBrakeState.Paused AndAlso
-           _riskBrakePauseUntilUtc > DateTime.MinValue AndAlso
            timestampUtc >= _riskBrakePauseUntilUtc Then
             FinalizeRiskBrakeBlockedEntriesLocked(timestampUtc, configuration)
             _riskBrakeState = If(
@@ -3738,6 +3808,7 @@ Public NotInheritable Class SpotTradeBotEngine
                                          If(exitReason.Equals("REGIME", StringComparison.OrdinalIgnoreCase),
                                             "REGIME",
                                             If(exitReason.Equals("FREIO", StringComparison.OrdinalIgnoreCase), "HANDBRAKE", "VENDA"))))))
+        CaptureTradeExitBook(completedTrade, price, timestampUtc, _activeExecutionSnapshot)
         completedTrade.StopObservation = observation
         _simulationLastAction = $"{actionText} simulado {symbol}: P/L {tradePnl:+0.00;-0.00;0.00} USDT"
         If observation IsNot Nothing Then
@@ -3778,11 +3849,24 @@ Public NotInheritable Class SpotTradeBotEngine
         Dim result As New SpotBotStopObservation With {.TriggerUtc = atUtc, .TriggerPrice = price}
         If book IsNot Nothing AndAlso book.BidPrice > 0D Then
             result.BestBid = book.BidPrice
-            If book.CapturedAtUtc > DateTime.MinValue AndAlso book.CapturedAtUtc <= atUtc Then
-                result.BookAgeMs = (atUtc - book.CapturedAtUtc).TotalMilliseconds
-            End If
+            If book.BidDepthQuote > 0D Then result.BidDepthQuote = book.BidDepthQuote
+            result.BookAgeMs = ExecutionBookAgeMs(book, atUtc)
         End If
         Return result
+    End Function
+
+    Private Shared Sub CaptureTradeExitBook(trade As SpotBotSimulationTrade, price As Decimal, atUtc As DateTime,
+                                            book As SpotBotExecutionSnapshot)
+        trade.ExitReferencePrice = price
+        If book Is Nothing OrElse book.BidPrice <= 0D Then Return
+        trade.ExitBid = book.BidPrice
+        If book.BidDepthQuote > 0D Then trade.ExitBidDepthQuote = book.BidDepthQuote
+        trade.ExitBookAgeMs = ExecutionBookAgeMs(book, atUtc)
+    End Sub
+
+    Private Shared Function ExecutionBookAgeMs(book As SpotBotExecutionSnapshot, atUtc As DateTime) As Double?
+        If book.CapturedAtUtc = DateTime.MinValue OrElse book.CapturedAtUtc > atUtc Then Return Nothing
+        Return (atUtc - book.CapturedAtUtc).TotalMilliseconds
     End Function
 
     Private Function QueuePendingBacktestExitLocked(
@@ -3866,6 +3950,7 @@ Public NotInheritable Class SpotTradeBotEngine
             .Symbol = symbol,
             .Strategy = If(position.Strategy, String.Empty),
             .ExitReason = "VENDA_PARCIAL",
+            .ExitReferencePrice = price,
             .Quantity = quantity,
             .EntryPrice = position.EntryPrice,
             .ExitPrice = price,
@@ -3926,6 +4011,8 @@ Public NotInheritable Class SpotTradeBotEngine
         _simulationFilledOrders = 0
         _simulationRejectedOrders = 0
         _simulationPartialFills = 0
+        _gridEntryDiagnostics.Clear()
+        _gridDiagnosticMinute.Clear()
         _simulationLastAction = "Carteira virtual reiniciada"
         _riskBrakeState = SpotBotRiskBrakeState.Normal
         _riskBrakeSessionStartEquity = _simulationQuoteBalance
@@ -4059,6 +4146,11 @@ Public NotInheritable Class SpotTradeBotEngine
         _simulationCompletedTrades = state.Snapshot.CompletedTrades
         _simulationWinningTrades = state.Snapshot.WinningTrades
         _simulationLosingTrades = state.Snapshot.LosingTrades
+        _gridEntryDiagnostics.Clear()
+        _gridDiagnosticMinute.Clear()
+        For Each item In state.Snapshot.GridEntryDiagnostics
+            _gridEntryDiagnostics(item.Key) = item.Value
+        Next
         _simulationLastAction = If(String.IsNullOrWhiteSpace(state.Snapshot.LastAction),
                                     "Simulação restaurada",
                                     state.Snapshot.LastAction)
@@ -4241,6 +4333,7 @@ Public NotInheritable Class SpotTradeBotEngine
             .LosingTrades = _simulationLosingTrades,
             .OpenPositions = _simulationPositions.Count,
             .LastAction = _simulationLastAction,
+            .GridEntryDiagnostics = New Dictionary(Of String, Long)(_gridEntryDiagnostics, StringComparer.Ordinal),
             .RiskBrakeState = _riskBrakeState,
             .RiskBrakeManualRealizedPnl = _riskBrakeManualRealizedPnl,
             .RiskBrakePeakEquity = _riskBrakePeakEquity,
@@ -5224,7 +5317,7 @@ Public NotInheritable Class SpotTradeBotEngine
         Dim selected As List(Of SpotBotStrategySignal) = Nothing
         Dim score As Decimal = 0D
 
-        Select Case configuration.CombinationMode
+        Select Case If(gridIsActive, SpotBotCombinationMode.Any, configuration.CombinationMode)
             Case SpotBotCombinationMode.Any
                 If buySignals.Sum(Function(item) item.Confidence) >= sellSignals.Sum(Function(item) item.Confidence) Then
                     direction = If(buySignals.Count > 0, SpotBotSignalDirection.Buy, SpotBotSignalDirection.Hold)
@@ -5316,6 +5409,7 @@ Public NotInheritable Class SpotTradeBotEngine
             .SimulationOnly = configuration.SimulationOnly,
             .GridManaged = gridManaged,
             .GridBuyLevel = selected.Max(Function(item) item.GridBuyLevel),
+            .GridTargetCeiling = selected.Max(Function(item) item.GridTargetCeiling),
             .GridSpacingPercent = gridSpacingPercent
         }
     End Function

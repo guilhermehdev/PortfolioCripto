@@ -136,7 +136,9 @@ Public Class SpotTradeBotTradesForm
             {"ExitPrice", "Saída preço"},
             {"CostBasis", "Custo"},
             {"GrossProceeds", "Bruto"},
-            {"Fees", "Taxas"},
+            {"EntryFee", "Taxa entrada"},
+            {"ExitFee", "Taxa saída"},
+            {"TotalFees", "Taxas totais"},
             {"Pnl", "P/L"},
             {"SupportPrice", "Suporte"},
             {"InitialStopPrice", "Stop inicial"},
@@ -150,14 +152,14 @@ Public Class SpotTradeBotTradesForm
             End If
         Next
 
-        For Each hiddenColumn In New String() {"Id", "RunId"}
+        For Each hiddenColumn In New String() {"Id", "RunId", "Fees"}
             If _grid.Columns.Contains(hiddenColumn) Then
                 _grid.Columns(hiddenColumn).Visible = False
             End If
         Next
 
         For Each decimalColumn In New String() {
-            "Quantity", "EntryPrice", "ExitPrice", "CostBasis", "GrossProceeds", "Fees", "Pnl", "SupportPrice", "InitialStopPrice", "ExitStopPrice"}
+            "Quantity", "EntryPrice", "ExitPrice", "CostBasis", "GrossProceeds", "EntryFee", "ExitFee", "TotalFees", "Pnl", "SupportPrice", "InitialStopPrice", "ExitStopPrice"}
             If _grid.Columns.Contains(decimalColumn) Then
                 _grid.Columns(decimalColumn).DefaultCellStyle.Format = "0.########"
                 _grid.Columns(decimalColumn).DefaultCellStyle.Alignment = DataGridViewContentAlignment.MiddleRight

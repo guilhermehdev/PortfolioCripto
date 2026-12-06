@@ -184,6 +184,7 @@ Public NotInheritable Class SpotTradeBotRepository
                 EnsureColumn(connection, "SpotBotRuns", "GridV2ProgressiveExposureEnabled", "INTEGER NOT NULL DEFAULT 1")
                 EnsureColumn(connection, "SpotBotRuns", "GridV2ProgressiveExposureReductionPercent", "REAL NOT NULL DEFAULT 25")
                 EnsureColumn(connection, "SpotBotRuns", "SlippagePercent", "REAL NOT NULL DEFAULT 0.05")
+                EnsureColumn(connection, "SpotBotRuns", "GridEntryDiagnosticsJson", "TEXT NOT NULL DEFAULT '{}'")
                 EnsureColumn(connection, "SpotBotRuns", "SimulationExecutionJson", "TEXT NOT NULL DEFAULT '{}'")
                 EnsureColumn(connection, "SpotBotRuns", "RunOrigin", "TEXT NOT NULL DEFAULT 'LEGACY'")
 
@@ -293,6 +294,11 @@ Public NotInheritable Class SpotTradeBotRepository
                 EnsureColumn(connection, "SpotBotTrades", "StopTriggerPrice", "REAL")
                 EnsureColumn(connection, "SpotBotTrades", "StopTriggerBid", "REAL")
                 EnsureColumn(connection, "SpotBotTrades", "StopTriggerBookAgeMs", "REAL")
+                EnsureColumn(connection, "SpotBotTrades", "StopTriggerBidDepthQuote", "REAL")
+                EnsureColumn(connection, "SpotBotTrades", "ExitReferencePrice", "REAL")
+                EnsureColumn(connection, "SpotBotTrades", "ExitBid", "REAL")
+                EnsureColumn(connection, "SpotBotTrades", "ExitBidDepthQuote", "REAL")
+                EnsureColumn(connection, "SpotBotTrades", "ExitBookAgeMs", "REAL")
                 EnsureColumn(connection, "SpotBotTrades", "InitialStopPrice", "REAL NOT NULL DEFAULT 0")
                 EnsureColumn(connection, "SpotBotTrades", "ExitStopPrice", "REAL NOT NULL DEFAULT 0")
 
@@ -757,8 +763,8 @@ Public NotInheritable Class SpotTradeBotRepository
             Using command As SqliteCommand = connection.CreateCommand()
                 command.CommandText =
                     "INSERT INTO SpotBotTrades(" &
-                    "RunId, Symbol, Strategy, ExitReason, Quantity, EntryPrice, ExitPrice, CostBasis, GrossProceeds, Fees, Pnl, SupportPrice, InitialStopPrice, ExitStopPrice, OpenedAtUtc, ClosedAtUtc, StopTriggerUtc, StopTriggerPrice, StopTriggerBid, StopTriggerBookAgeMs) " &
-                    "VALUES($runId, $symbol, $strategy, $exitReason, $quantity, $entryPrice, $exitPrice, $costBasis, $grossProceeds, $fees, $pnl, $supportPrice, $initialStopPrice, $exitStopPrice, $openedAtUtc, $closedAtUtc, $StopTriggerUtc, $StopTriggerPrice, $StopTriggerBid, $StopTriggerBookAgeMs);"
+                    "RunId, Symbol, Strategy, ExitReason, Quantity, EntryPrice, ExitPrice, CostBasis, GrossProceeds, Fees, Pnl, SupportPrice, InitialStopPrice, ExitStopPrice, OpenedAtUtc, ClosedAtUtc, StopTriggerUtc, StopTriggerPrice, StopTriggerBid, StopTriggerBookAgeMs, StopTriggerBidDepthQuote, ExitReferencePrice, ExitBid, ExitBidDepthQuote, ExitBookAgeMs) " &
+                    "VALUES($runId, $symbol, $strategy, $exitReason, $quantity, $entryPrice, $exitPrice, $costBasis, $grossProceeds, $fees, $pnl, $supportPrice, $initialStopPrice, $exitStopPrice, $openedAtUtc, $closedAtUtc, $StopTriggerUtc, $StopTriggerPrice, $StopTriggerBid, $StopTriggerBookAgeMs, $StopTriggerBidDepthQuote, $ExitReferencePrice, $ExitBid, $ExitBidDepthQuote, $ExitBookAgeMs);"
                 command.Parameters.AddWithValue("$runId", runId)
                 command.Parameters.AddWithValue("$symbol", If(trade.Symbol, String.Empty).Trim().ToUpperInvariant())
                 command.Parameters.AddWithValue("$strategy", If(trade.Strategy, String.Empty))
@@ -780,6 +786,11 @@ Public NotInheritable Class SpotTradeBotRepository
                 command.Parameters.AddWithValue("$StopTriggerPrice", If(obs Is Nothing, CObj(DBNull.Value), CDbl(obs.TriggerPrice)))
                 command.Parameters.AddWithValue("$StopTriggerBid", If(obs?.BestBid Is Nothing, CObj(DBNull.Value), CDbl(obs.BestBid.Value)))
                 command.Parameters.AddWithValue("$StopTriggerBookAgeMs", If(CObj(obs?.BookAgeMs), DBNull.Value))
+                command.Parameters.AddWithValue("$StopTriggerBidDepthQuote", If(CObj(obs?.BidDepthQuote), DBNull.Value))
+                command.Parameters.AddWithValue("$ExitReferencePrice", If(CObj(trade.ExitReferencePrice), DBNull.Value))
+                command.Parameters.AddWithValue("$ExitBid", If(CObj(trade.ExitBid), DBNull.Value))
+                command.Parameters.AddWithValue("$ExitBidDepthQuote", If(CObj(trade.ExitBidDepthQuote), DBNull.Value))
+                command.Parameters.AddWithValue("$ExitBookAgeMs", If(CObj(trade.ExitBookAgeMs), DBNull.Value))
                 command.ExecuteNonQuery()
             End Using
         End Using
@@ -942,7 +953,7 @@ Public NotInheritable Class SpotTradeBotRepository
                      "RiskBrakeReason = $riskBrakeReason, RiskBrakeBlockedEntries = $riskBrakeBlockedEntries, " &
                      "RiskBrakeEstimatedAvoidedPnl = $riskBrakeEstimatedAvoidedPnl, RiskBrakePauseCount = $riskBrakePauseCount, " &
                      "RiskBrakeLastPauseStartedUtc = $riskBrakeLastPauseStartedUtc, RiskBrakeLastPauseEndedUtc = $riskBrakeLastPauseEndedUtc, " &
-                    "RiskBrakeManualRealizedPnl = $riskBrakeManualRealizedPnl, " &
+                    "GridEntryDiagnosticsJson = $gridEntryDiagnostics, RiskBrakeManualRealizedPnl = $riskBrakeManualRealizedPnl, " &
                     "UpdatedAt = CURRENT_TIMESTAMP WHERE Id = $runId;"
                 command.Parameters.AddWithValue("$endedAt", If(endedAtUtc = DateTime.MinValue, CType(DBNull.Value, Object), UtcText(endedAtUtc)))
                 command.Parameters.AddWithValue("$status", If(status, String.Empty))
@@ -967,6 +978,7 @@ Public NotInheritable Class SpotTradeBotRepository
                 command.Parameters.AddWithValue("$riskBrakePauseCount", Math.Max(0, snapshot.RiskBrakePauseCount))
                 command.Parameters.AddWithValue("$riskBrakeLastPauseStartedUtc", If(snapshot.RiskBrakeLastPauseStartedUtc = DateTime.MinValue, CType(DBNull.Value, Object), UtcText(snapshot.RiskBrakeLastPauseStartedUtc)))
                 command.Parameters.AddWithValue("$riskBrakeLastPauseEndedUtc", If(snapshot.RiskBrakeLastPauseEndedUtc = DateTime.MinValue, CType(DBNull.Value, Object), UtcText(snapshot.RiskBrakeLastPauseEndedUtc)))
+                command.Parameters.AddWithValue("$gridEntryDiagnostics", JsonSerializer.Serialize(snapshot.GridEntryDiagnostics))
                 AddRealParameter(command, "$riskBrakeManualRealizedPnl", snapshot.RiskBrakeManualRealizedPnl)
                 command.Parameters.AddWithValue("$runId", runId)
                 command.ExecuteNonQuery()
@@ -1007,7 +1019,10 @@ Public NotInheritable Class SpotTradeBotRepository
             Using command As SqliteCommand = connection.CreateCommand()
                 command.CommandText =
                     "SELECT Id, RunId, Symbol, Strategy, ExitReason, Quantity, EntryPrice, ExitPrice, CostBasis, " &
-                    "GrossProceeds, Fees, Pnl, SupportPrice, InitialStopPrice, ExitStopPrice, OpenedAtUtc, ClosedAtUtc, StopTriggerUtc, StopTriggerPrice, StopTriggerBid, StopTriggerBookAgeMs " &
+                    "GrossProceeds, Fees, Pnl, SupportPrice, InitialStopPrice, ExitStopPrice, OpenedAtUtc, ClosedAtUtc, StopTriggerUtc, StopTriggerPrice, StopTriggerBid, StopTriggerBookAgeMs, " &
+                    "MAX(0, CostBasis - Quantity * EntryPrice) AS EntryFee, Fees AS ExitFee, " &
+                    "MAX(0, CostBasis - Quantity * EntryPrice) + Fees AS TotalFees, " &
+                    "StopTriggerBidDepthQuote, ExitReferencePrice, ExitBid, ExitBidDepthQuote, ExitBookAgeMs " &
                     "FROM SpotBotTrades WHERE RunId = $runId ORDER BY ClosedAtUtc, Id;"
                 command.Parameters.AddWithValue("$runId", runId)
                 Using reader = command.ExecuteReader()
@@ -1073,7 +1088,7 @@ Public NotInheritable Class SpotTradeBotRepository
                          "GridV2BtcMildDeclineMinimumPercent, GridV2BtcMildDeclineMaximumPercent, RiskBrakeManualRealizedPnl, " &
                          "GridV2MaximumHoldingMinutes, GridV2RegimeExitEnabled, GridV2ProgressiveExposureEnabled, GridV2ProgressiveExposureReductionPercent, SlippagePercent, " &
                          "NewPositionProfitGateEnabled, MinimumNetProfitBeforeNewPositionPercent, NewPositionProfitGateFreePositions, " &
-                         "GridV2StopConfirmationEnabled, GridV2StopConfirmationCandles, GridV2StopEmergencyBufferPercent, GridV2MacroFilterEnabled, SimulationExecutionJson " &
+                         "GridV2StopConfirmationEnabled, GridV2StopConfirmationCandles, GridV2StopEmergencyBufferPercent, GridV2MacroFilterEnabled, SimulationExecutionJson, GridEntryDiagnosticsJson " &
                     "FROM SpotBotRuns WHERE " & RestorablePaperRunFilter & " ORDER BY Id DESC LIMIT 1;"
 
                 Using reader = command.ExecuteReader()
@@ -1172,6 +1187,15 @@ Public NotInheritable Class SpotTradeBotRepository
                     state.SimulationExecutionSettings = If(reader.IsDBNull(86),
                         New SpotBotSimulationExecutionSettings(),
                         DeserializeExecutionSettings(reader.GetString(86)))
+                    If Not reader.IsDBNull(87) Then
+                        Try
+                            state.Snapshot.GridEntryDiagnostics = If(
+                                JsonSerializer.Deserialize(Of Dictionary(Of String, Long))(reader.GetString(87)),
+                                New Dictionary(Of String, Long)(StringComparer.Ordinal))
+                        Catch ex As JsonException
+                            Debug.WriteLine("Diagnóstico Grid ilegível: " & ex.Message)
+                        End Try
+                    End If
 
                     If Not reader.IsDBNull(2) Then
                         For Each strategyText In reader.GetString(2).Split(","c, StringSplitOptions.RemoveEmptyEntries)

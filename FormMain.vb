@@ -54,7 +54,8 @@ Public Class FormMain
     Private _spotOverviewInitialized As Boolean = False
     Private _dgOrdensSpot As DataGridView
     Private _btAtualizarOrdensSpot As Button
-    Private _spotOrdersLoadRunning As Boolean = False
+    Private ReadOnly _spotOrdersLoadLock As New Threading.SemaphoreSlim(1)
+    Private ReadOnly _spotCashLoadLock As New Threading.SemaphoreSlim(1)
     Private _cbSpotOrderSymbol As ComboBox
     Private _cbSpotOrderExchange As ComboBox
     Private _cbSpotOrderSide As ComboBox
@@ -68,7 +69,7 @@ Public Class FormMain
     Private _btAbrirSpotOrder As Button
     Private _dgOrdensFuturos As DataGridView
     Private _btAtualizarOrdensFuturos As Button
-    Private _futuresOrdersLoadRunning As Boolean = False
+    Private ReadOnly _futuresOrdersLoadLock As New Threading.SemaphoreSlim(1)
     Private _cbFuturesOrderExchange As ComboBox
     Private _cbFuturesOrderSymbol As ComboBox
     Private _cbFuturesOrderSide As ComboBox
@@ -2072,6 +2073,7 @@ BuildSpotBotGrid:
 
             Try
                 Await refreshMarket()
+                Await RefreshSpotOrderCashAsync()
             Catch ex As Exception
                 Debug.WriteLine("DCA: ordem enviada, mas a atualização do portfólio falhou: " & ex.Message)
             End Try
@@ -3458,9 +3460,11 @@ BuildSpotBotGrid:
                "Perfil ativo: Base Original Protegida (Bollinger 25/3); alvo na média central e stop no extremo do candle.",
                "Perfil base: Base Original Protegida desativada."),
             Color.LightGray)
-        AppendSpotBotLog(
-            $"Timeframe: {If(_spotTradeBot.Configuration.BollingerCandleMinutes = 240, "4 horas", "diário")}.",
-            Color.LightGray)
+        If _botBollingerMode.SelectedIndex = 0 Then
+            AppendSpotBotLog(
+                $"Timeframe da estratégia base: {If(_spotTradeBot.Configuration.BollingerCandleMinutes = 240, "4 horas", "diário")}.",
+                Color.LightGray)
+        End If
         AppendSpotBotLog($"Universo: {universe.Count} ativo(s) ({If(_spotTradeBot.Configuration.UniverseMode = SpotBotUniverseMode.TopVolume, "Top volume", "Manual")}).", Color.LightGray)
         If _spotTradeBot.Configuration.UniverseMode = SpotBotUniverseMode.TopVolume Then
             AppendSpotBotLog(
@@ -3516,9 +3520,8 @@ BuildSpotBotGrid:
             $"(+{_spotTradeBot.Configuration.BitcoinCrisisRecoveryPercent:0.##}% desde a mínima).",
             Color.Orange)
         AppendSpotBotLog(
-            "Coordenador BTC: após qualquer flush, proteção diária ou crise, " &
-            "novas entradas aguardam região de fundo semanal/mensal, quebra diária e volume comprador acima da EMA 9.",
-            Color.Orange)
+            "Coordenador BTC: flush e proteção diária usam pausas temporizadas. Modo Crise e Handbrake aguardam confirmação diária de reversão.",
+            Color.LightGray)
         AppendSpotBotLog(
             $"Freio de perdas: {If(_spotTradeBot.Configuration.RiskBrakeEnabled, "ativo", "desligado")}; " &
             $"limite {_spotTradeBot.Configuration.RiskBrakeSessionLossPercent:0.##}%; " &
@@ -3551,7 +3554,7 @@ BuildSpotBotGrid:
                 $"redução progressiva por nível: {If(_spotTradeBot.Configuration.GridV2ProgressiveExposureEnabled, _spotTradeBot.Configuration.GridV2ProgressiveExposureReductionPercent.ToString("0.##") & "%", "não")}; " &
                 $"ignora suporte a menos de {_spotTradeBot.Configuration.GridV2MinimumSupportDistancePercent:0.##}%, confirma o SL em {Math.Max(1, _spotTradeBot.Configuration.GridV2StopConfirmationCandles)} candles de 1 min " &
                 $"(emergência em {_spotTradeBot.Configuration.GridV2StopEmergencyBufferPercent:0.##}%), usa SL estrutural com mínimo de {_spotTradeBot.Configuration.GridV2MinimumStopPercent:0.##}% e limite de {_spotTradeBot.Configuration.GridV2MaximumStopPercent:0.##}%, " &
-                "com alvo mínimo de 1,5R por nível, " &
+                "planeja o alvo com 1,5R bruto por nível e exige pelo menos 1R líquido dentro da faixa após simular a execução, " &
                 "e bloqueia o ativo após 2 stops até a recuperação confirmada." &
                 If(_spotTradeBot.Configuration.GridV2BtcMildDeclineEnabled,
                    $" Regime BTC Leve Queda ativo: queda diária entre {_spotTradeBot.Configuration.GridV2BtcMildDeclineMinimumPercent:0.##}% e {_spotTradeBot.Configuration.GridV2BtcMildDeclineMaximumPercent:0.##}%.",
@@ -3571,16 +3574,7 @@ BuildSpotBotGrid:
             _spotBotUniverseRefreshTimer.Stop()
         End If
         _spotBotUniverseNextRefreshUtc = DateTime.MinValue
-        Dim stoppedRunId = _spotTradeBot.ActiveRunId
         _spotTradeBot.Stop()
-        Try
-            Dim bookPath = ExportSpotBotExecutionSnapshots(stoppedRunId)
-            If Not String.IsNullOrWhiteSpace(bookPath) Then
-                AppendSpotBotLog("Livro capturado exportado: " & bookPath, Color.LightGray)
-            End If
-        Catch ex As Exception
-            AppendSpotBotLog("Não foi possível exportar o livro capturado: " & ex.Message, Color.Orange)
-        End Try
         _binancePaperWsConnectionKnown = False
         _binancePaperWsConnected = False
         _botStart.Enabled = True
@@ -4378,7 +4372,7 @@ BuildSpotBotGrid:
                     If Not belongs Then Continue For
                     summary.Trades += 1
                     summary.Pnl += trade.Pnl
-                    summary.Fees += trade.Fees
+                    summary.Fees += trade.TotalFees
                     If trade.Pnl > 0D Then
                         summary.WinningTrades += 1
                     ElseIf trade.Pnl < 0D Then
@@ -4649,7 +4643,7 @@ BuildSpotBotGrid:
                 End If
                 summary.Trades += 1
                 summary.Pnl += trade.Pnl
-                summary.Fees += trade.Fees
+                summary.Fees += trade.TotalFees
                 If trade.Pnl > 0D Then
                     summary.WinningTrades += 1
                 ElseIf trade.Pnl < 0D Then
@@ -5082,7 +5076,9 @@ BuildSpotBotGrid:
         End Select
     End Function
 
-    Private Sub SpotBotExport_Click(sender As Object, e As EventArgs)
+    Private Async Sub SpotBotExport_Click(sender As Object, e As EventArgs)
+        Dim exportButton = TryCast(sender, Button)
+        If exportButton IsNot Nothing Then exportButton.Enabled = False
         Try
             Dim state = SpotTradeBotRepository.LoadLatestRestorableState()
             If state Is Nothing OrElse state.Snapshot Is Nothing Then
@@ -5104,31 +5100,54 @@ BuildSpotBotGrid:
 
                 If dialog.ShowDialog(Me) <> DialogResult.OK Then Return
 
+                Dim includeBook = MessageBox.Show(
+                    Me, "Incluir o livro de ofertas capturado nesta run?",
+                    "Exportar Tradebot", MessageBoxButtons.YesNoCancel, MessageBoxIcon.Question,
+                    MessageBoxDefaultButton.Button2)
+                If includeBook = DialogResult.Cancel Then Return
+
                 Dim basePath = Path.Combine(
                     Path.GetDirectoryName(dialog.FileName),
                     Path.GetFileNameWithoutExtension(dialog.FileName))
 
-                WriteSpotBotSummaryCsv(basePath & "_resumo.csv", state)
-                WriteSpotBotDataTableCsv(basePath & "_trades.csv", SpotTradeBotRepository.GetTrades(state.RunId))
-                WriteSpotBotDataTableCsv(basePath & "_posicoes.csv", SpotTradeBotRepository.GetOpenPositions(state.RunId))
-                WriteSpotBotComparisonCsv(basePath & "_comparacao.csv", state)
+                Dim files = Await Task.Run(
+                    Function()
+                        Dim paths As New List(Of String) From {
+                            basePath & "_resumo.csv", basePath & "_trades.csv",
+                            basePath & "_posicoes.csv", basePath & "_comparacao.csv"}
+                        Dim trades = SpotTradeBotRepository.GetTrades(state.RunId)
+                        WriteSpotBotSummaryCsv(paths(0), state, trades)
+                        WriteSpotBotDataTableCsv(paths(1), trades)
+                        WriteSpotBotDataTableCsv(paths(2), SpotTradeBotRepository.GetOpenPositions(state.RunId))
+                        WriteSpotBotComparisonCsv(paths(3), state, trades)
+                        If includeBook = DialogResult.Yes Then
+                            Dim bookPath = basePath & "_livro.csv"
+                            If ExportSpotBotExecutionSnapshots(state.RunId, bookPath) Then paths.Add(bookPath)
+                        End If
+                        Return paths
+                    End Function)
 
+                If IsDisposed OrElse Disposing Then Return
+                Dim exportMessage = "Arquivos CSV exportados:" & Environment.NewLine &
+                    String.Join(Environment.NewLine, files.Select(Function(file) Path.GetFileName(file)))
+                If includeBook = DialogResult.Yes AndAlso files.Count = 4 Then
+                    exportMessage &= Environment.NewLine & "A run não possui registros de livro de ofertas."
+                End If
                 MessageBox.Show(
-                    "Resultados exportados em quatro arquivos CSV:" & Environment.NewLine &
-                    Path.GetFileName(basePath & "_resumo.csv") & Environment.NewLine &
-                    Path.GetFileName(basePath & "_trades.csv") & Environment.NewLine &
-                    Path.GetFileName(basePath & "_posicoes.csv") & Environment.NewLine &
-                    Path.GetFileName(basePath & "_comparacao.csv"),
+                    Me, exportMessage,
                     "Exportar Tradebot",
                     MessageBoxButtons.OK,
                     MessageBoxIcon.Information)
             End Using
         Catch ex As Exception
+            If IsDisposed OrElse Disposing Then Return
             MessageBox.Show(
                 "Erro exportando os resultados: " & ex.Message,
                 "Exportar Tradebot",
                 MessageBoxButtons.OK,
                 MessageBoxIcon.Error)
+        Finally
+            If exportButton IsNot Nothing AndAlso Not exportButton.IsDisposed Then exportButton.Enabled = True
         End Try
     End Sub
 
@@ -5161,7 +5180,7 @@ BuildSpotBotGrid:
         End Try
     End Sub
 
-    Private Shared Sub WriteSpotBotSummaryCsv(filePath As String, state As SpotBotPersistedSimulationState)
+    Private Shared Sub WriteSpotBotSummaryCsv(filePath As String, state As SpotBotPersistedSimulationState, trades As DataTable)
         Dim snapshot = state.Snapshot
         Dim builder As New StringBuilder()
         builder.AppendLine("Campo;Valor")
@@ -5178,6 +5197,9 @@ BuildSpotBotGrid:
         AppendSpotBotCsvPair(builder, "PatrimonioUSDT", snapshot.Equity)
         AppendSpotBotCsvPair(builder, "PnlTotalUSDT", snapshot.TotalPnl)
         AppendSpotBotCsvPair(builder, "Trades", snapshot.CompletedTrades)
+        AppendSpotBotCsvPair(builder, "TaxasEntradaTradesFechadosUSDT", trades.AsEnumerable().Sum(Function(row) DecimalFromDataRow(row, "EntryFee")))
+        AppendSpotBotCsvPair(builder, "TaxasSaidaTradesFechadosUSDT", trades.AsEnumerable().Sum(Function(row) DecimalFromDataRow(row, "ExitFee")))
+        AppendSpotBotCsvPair(builder, "TaxasTotaisTradesFechadosUSDT", trades.AsEnumerable().Sum(Function(row) DecimalFromDataRow(row, "TotalFees")))
         AppendSpotBotCsvPair(builder, "TradesVencedores", snapshot.WinningTrades)
         AppendSpotBotCsvPair(builder, "TradesPerdedores", snapshot.LosingTrades)
         AppendSpotBotCsvPair(builder, "WinRatePercentual", snapshot.WinRatePercent)
@@ -5247,11 +5269,14 @@ BuildSpotBotGrid:
         AppendSpotBotCsvPair(builder, "AlocacaoPercentual", state.AllocationPercent)
         AppendSpotBotCsvPair(builder, "Taxa", state.FeeRate)
         AppendSpotBotCsvPair(builder, "SlippagePercentual", state.SlippagePercent)
+        For Each diagnostic In snapshot.GridEntryDiagnostics.OrderBy(Function(item) item.Key)
+            AppendSpotBotCsvPair(builder, "Grid avaliações por ativo/minuto - " & diagnostic.Key, diagnostic.Value)
+        Next
         AppendSpotBotCsvPair(builder, "UltimaAcao", snapshot.LastAction)
         File.WriteAllText(filePath, builder.ToString(), New UTF8Encoding(True))
     End Sub
 
-    Private Shared Sub WriteSpotBotComparisonCsv(filePath As String, state As SpotBotPersistedSimulationState)
+    Private Shared Sub WriteSpotBotComparisonCsv(filePath As String, state As SpotBotPersistedSimulationState, currentTrades As DataTable)
         Dim builder As New StringBuilder()
         builder.AppendLine("Campo;Atual;Run anterior;Delta")
 
@@ -5269,13 +5294,12 @@ BuildSpotBotGrid:
                 FirstOrDefault()
         End If
 
-        Dim currentTrades = SpotTradeBotRepository.GetTrades(state.RunId)
         Dim currentStops = If(currentTrades Is Nothing,
                               0D,
                               currentTrades.AsEnumerable().Count(Function(row) IsSpotBotStopExitReason(row("ExitReason"))))
         Dim currentFees = If(currentTrades Is Nothing,
                              0D,
-                             currentTrades.AsEnumerable().Sum(Function(row) DecimalFromDataRow(row, "Fees")))
+                             currentTrades.AsEnumerable().Sum(Function(row) DecimalFromDataRow(row, "TotalFees")))
 
         Dim previousRunId As Object = Nothing
         Dim previousTrades As DataTable = Nothing
@@ -5298,7 +5322,7 @@ BuildSpotBotGrid:
                                previousTrades.AsEnumerable().Count(Function(row) IsSpotBotStopExitReason(row("ExitReason"))))
             previousFees = If(previousTrades Is Nothing,
                               0D,
-                              previousTrades.AsEnumerable().Sum(Function(row) DecimalFromDataRow(row, "Fees")))
+                              previousTrades.AsEnumerable().Sum(Function(row) DecimalFromDataRow(row, "TotalFees")))
         End If
 
         AppendSpotBotComparisonRow(builder, "RunId", state.RunId, previousRunId)
@@ -5361,15 +5385,11 @@ BuildSpotBotGrid:
         File.WriteAllText(filePath, builder.ToString(), New UTF8Encoding(True))
     End Sub
 
-    Private Shared Function ExportSpotBotExecutionSnapshots(runId As Long) As String
-        If runId <= 0 Then Return String.Empty
+    Private Shared Function ExportSpotBotExecutionSnapshots(runId As Long, outputPath As String) As Boolean
         Dim table = SpotTradeBotRepository.GetExecutionSnapshots(runId)
-        If table Is Nothing OrElse table.Rows.Count = 0 Then Return String.Empty
-        Dim desktop = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory)
-        If String.IsNullOrWhiteSpace(desktop) Then desktop = Application.StartupPath
-        Dim outputPath As String = IO.Path.Combine(desktop, $"tradebot_run_{runId}_livro.csv")
+        If table.Rows.Count = 0 Then Return False
         WriteSpotBotDataTableCsv(outputPath, table)
-        Return outputPath
+        Return True
     End Function
 
     Private Shared Function FormatSpotBotCsvValue(value As Object) As String
@@ -8026,8 +8046,9 @@ BuildSpotBotGrid:
                                    Await _gateSpot.GATE_CreateSpotOrderAsync(tradingSymbol, "SELL", "LIMIT", quantity, limitPrice),
                                    Await B.BINANCE_CreateSpotOrderAsync(tradingSymbol, "SELL", "LIMIT", quantity, limitPrice))
             row.Cells("SpotExitPrice").Value = String.Empty
+            Await RefreshSpotOrderCashAsync()
             Await RefreshSpotPortfolioAfterFilledOrderAsync(orderResponse, wallet, limitPrice)
-            Await LoadSpotOrdersAsync()
+            Await LoadSpotOrdersAsync(waitForCurrentLoad:=True)
             MessageBox.Show($"Ordem de fechamento enviada para {wallet}.", "Fechar posição", MessageBoxButtons.OK, MessageBoxIcon.Information)
         Catch ex As Exception
             MessageBox.Show(
@@ -8172,9 +8193,6 @@ BuildSpotBotGrid:
 
             _futuresEquityBaseUsd = futuresAccount.WalletBalance
             _futuresEquityLoaded = accountLoaded
-            _futuresAvailableUsd = futuresAccount.AvailableBalance
-            UpdateFuturesOrderAvailableLabel()
-
             UpdateFuturesPnlSummary()
 
             If Not UseBinanceFutures AndAlso _futuresUserStreamStarted Then
@@ -8266,12 +8284,14 @@ BuildSpotBotGrid:
         Return If(symbol, String.Empty) & "|" & If(side, String.Empty)
     End Function
 
-    Private Async Function LoadSpotOrdersAsync() As Task
-        If _spotOrdersLoadRunning OrElse _dgOrdensSpot Is Nothing Then
+    Private Async Function LoadSpotOrdersAsync(Optional waitForCurrentLoad As Boolean = False) As Task
+        If _dgOrdensSpot Is Nothing Then Return
+        If waitForCurrentLoad Then
+            Await _spotOrdersLoadLock.WaitAsync()
+        ElseIf Not _spotOrdersLoadLock.Wait(0) Then
             Return
         End If
 
-        _spotOrdersLoadRunning = True
         _dgOrdensSpot.Cursor = Cursors.WaitCursor
 
         Try
@@ -8359,7 +8379,7 @@ BuildSpotBotGrid:
                 MessageBoxIcon.Error)
         Finally
             _dgOrdensSpot.Cursor = Cursors.Default
-            _spotOrdersLoadRunning = False
+            _spotOrdersLoadLock.Release()
         End Try
     End Function
 
@@ -8724,7 +8744,7 @@ BuildSpotBotGrid:
 
         SetFuturesOrderInputText(
             _txtFuturesOrderQuantity,
-            (notional / price).ToString("0.########", CultureInfo.GetCultureInfo("en-US")))
+            FormatOrderQuantity(notional / price, CultureInfo.InvariantCulture))
     End Sub
 
     Private Sub UpdateFuturesOrderLinkedValue()
@@ -8748,6 +8768,7 @@ BuildSpotBotGrid:
 
     Private Sub FuturesOrderQuantityChanged(sender As Object, e As EventArgs)
         If _futuresOrderInputUpdating Then Return
+        LimitOrderQuantityInput(DirectCast(sender, TextBox), AddressOf SetFuturesOrderInputText)
         _futuresOrderInputMode = "Quantity"
         UpdateFuturesOrderNotional()
     End Sub
@@ -8778,7 +8799,7 @@ BuildSpotBotGrid:
         Await EnsureFuturesMarketWebSocketAsync()
         UpdateFuturesOrderCurrentPrice()
         Await LoadFuturesOrderCurrentPriceAsync()
-        Await LoadFuturesOrdersAsync()
+        Await LoadFuturesOrdersAsync(waitForCurrentLoad:=True)
     End Sub
 
     Private Async Sub FuturesOrderSymbolChanged(sender As Object, e As EventArgs)
@@ -8802,12 +8823,14 @@ BuildSpotBotGrid:
         f.Show()
     End Sub
 
-    Private Async Function LoadFuturesOrdersAsync() As Task
-        If _futuresOrdersLoadRunning OrElse _dgOrdensFuturos Is Nothing Then
+    Private Async Function LoadFuturesOrdersAsync(Optional waitForCurrentLoad As Boolean = False) As Task
+        If _dgOrdensFuturos Is Nothing Then Return
+        If waitForCurrentLoad Then
+            Await _futuresOrdersLoadLock.WaitAsync()
+        ElseIf Not _futuresOrdersLoadLock.Wait(0) Then
             Return
         End If
 
-        _futuresOrdersLoadRunning = True
         _dgOrdensFuturos.Cursor = Cursors.WaitCursor
 
         Try
@@ -8837,8 +8860,10 @@ BuildSpotBotGrid:
                 Throw New InvalidOperationException(
                     $"A conta de futuros da exchange {selectedExchange} não está disponível. Configure as credenciais e as permissões dessa exchange.")
             End If
-            _futuresAvailableUsd = availableBalance
-            UpdateFuturesOrderAvailableLabel()
+            If selectedExchange = GetSelectedFuturesOrderExchange() Then
+                _futuresAvailableUsd = availableBalance
+                UpdateFuturesOrderAvailableLabel()
+            End If
 
             Try
                 If selectedExchange = "BINANCE" AndAlso UseBinanceFutures Then
@@ -9008,7 +9033,7 @@ BuildSpotBotGrid:
                 MessageBoxIcon.Error)
         Finally
             _dgOrdensFuturos.Cursor = Cursors.Default
-            _futuresOrdersLoadRunning = False
+            _futuresOrdersLoadLock.Release()
         End Try
     End Function
 
@@ -9328,7 +9353,7 @@ BuildSpotBotGrid:
             Else
                 Await B.BINANCE_CreateFuturesOrderAsync(symbol, positionSide, orderType, quantity, price)
             End If
-            Await LoadFuturesOrdersAsync()
+            Await LoadFuturesOrdersAsync(waitForCurrentLoad:=True)
             MessageBox.Show($"Ordem enviada para {exchange}.", "Ordem Futures", MessageBoxButtons.OK, MessageBoxIcon.Information)
         Catch ex As Exception
             MessageBox.Show(
@@ -9493,6 +9518,7 @@ BuildSpotBotGrid:
 
     Private Sub SpotOrderQuantityChanged(sender As Object, e As EventArgs)
         If _spotOrderInputUpdating Then Return
+        LimitOrderQuantityInput(DirectCast(sender, TextBox), AddressOf SetSpotOrderInputText)
         _spotOrderInputMode = "Quantity"
         UpdateSpotOrderLinkedValue()
     End Sub
@@ -9519,10 +9545,7 @@ BuildSpotBotGrid:
 
     Public Sub ApplySpotCashFromPopup(cashUsd As Decimal)
         _spotCashUsd = Math.Max(0D, cashUsd)
-        _spotOrderCashUsd = _spotCashUsd
-        _spotOrderCashExchange = If(_cbSpotOrderExchange?.Text.Trim().ToUpperInvariant(), String.Empty)
         _spotCashLoadedFromAccount = True
-        UpdateSpotOrderCashLabel()
 
         If _spotOverviewInitialized AndAlso Not _marketRefreshRunning Then
             UpdateRealtimeOverview(force:=True)
@@ -9530,23 +9553,30 @@ BuildSpotBotGrid:
     End Sub
 
     Private Async Function RefreshSpotOrderCashAsync() As Task
+        Await _spotCashLoadLock.WaitAsync()
+        Try
+            Await LoadSpotOrderCashAsync()
+        Finally
+            _spotCashLoadLock.Release()
+        End Try
+    End Function
+
+    Private Async Function LoadSpotOrderCashAsync() As Task
         Dim cashUsd As Decimal = 0D
-        Dim selectedCashUsd As Decimal = 0D
-        Dim selectedExchange = If(_cbSpotOrderExchange?.Text.Trim().ToUpperInvariant(), "BINANCE")
+        Dim availableByExchange As New Dictionary(Of String, Decimal)(StringComparer.OrdinalIgnoreCase)
         Dim accountLoaded = False
 
         If Not String.IsNullOrWhiteSpace(ExchangeCredentials.BinanceAPIKey) AndAlso
            Not String.IsNullOrWhiteSpace(ExchangeCredentials.BinanceSecretKey) Then
             Try
-                Dim assets = Await B.BINANCE_GetSpotAssetsFull()
+                Dim availableAssets As New Dictionary(Of String, Decimal)(StringComparer.OrdinalIgnoreCase)
+                Dim assets = Await B.BINANCE_GetSpotAssetsFull(availableAssets)
                 Dim binanceCashUsd As Decimal = 0D
                 For Each asset In assets
                     If Cjson.stablecoins.Contains(asset.Key) Then binanceCashUsd += asset.Value
                 Next
                 cashUsd += binanceCashUsd
-                If String.Equals(selectedExchange, "BINANCE", StringComparison.OrdinalIgnoreCase) Then
-                    selectedCashUsd = binanceCashUsd
-                End If
+                availableByExchange("BINANCE") = availableAssets.Where(Function(asset) Cjson.stablecoins.Contains(asset.Key)).Sum(Function(asset) asset.Value)
                 accountLoaded = True
             Catch ex As Exception
                 Debug.WriteLine("Erro ao carregar Caixa Spot Binance: " & ex.Message)
@@ -9556,33 +9586,32 @@ BuildSpotBotGrid:
         If Not String.IsNullOrWhiteSpace(ExchangeCredentials.GateAPIKey) AndAlso
            Not String.IsNullOrWhiteSpace(ExchangeCredentials.GateSecretKey) Then
             Try
-                Dim gateAssets = Await _gateSpot.GATE_GetAllSpotAssets()
+                Dim availableAssets As New Dictionary(Of String, Decimal)(StringComparer.OrdinalIgnoreCase)
+                Dim gateAssets = Await _gateSpot.GATE_GetAllSpotAssets(availableAssets)
                 Dim gateCashUsd As Decimal = 0D
                 For Each asset In gateAssets
                     If Cjson.stablecoins.Contains(asset.Key) Then gateCashUsd += asset.Value
                 Next
                 cashUsd += gateCashUsd
-                If String.Equals(selectedExchange, "GATE.IO", StringComparison.OrdinalIgnoreCase) Then
-                    selectedCashUsd = gateCashUsd
-                End If
+                availableByExchange("GATE.IO") = availableAssets.Where(Function(asset) Cjson.stablecoins.Contains(asset.Key)).Sum(Function(asset) asset.Value)
                 accountLoaded = True
             Catch ex As Exception
                 Debug.WriteLine("Erro ao carregar Caixa Spot Gate: " & ex.Message)
             End Try
         End If
 
-        If Not accountLoaded Then
-            _spotOrderCashUsd = 0D
+        Dim selectedExchange = If(_cbSpotOrderExchange?.Text.Trim().ToUpperInvariant(), "BINANCE")
+        Dim availableCash As Decimal
+        If availableByExchange.TryGetValue(selectedExchange, availableCash) OrElse
+           Not String.Equals(_spotOrderCashExchange, selectedExchange, StringComparison.OrdinalIgnoreCase) Then
+            _spotOrderCashUsd = availableCash
             _spotOrderCashExchange = selectedExchange
             UpdateSpotOrderCashLabel()
-            Return
         End If
+        If Not accountLoaded Then Return
 
         _spotCashUsd = cashUsd
-        _spotOrderCashUsd = selectedCashUsd
-        _spotOrderCashExchange = selectedExchange
         _spotCashLoadedFromAccount = True
-        UpdateSpotOrderCashLabel()
 
         ' A abertura/atualização do painel de ordens também consulta o
         ' saldo Spot. Quando uma ordem acabou de preencher, aproveite a
@@ -9720,8 +9749,26 @@ BuildSpotBotGrid:
 
         SetSpotOrderInputText(
             _txtSpotOrderQuantity,
-            (notional / price).ToString("0.########", CultureInfo.GetCultureInfo("en-US")))
+            FormatOrderQuantity(notional / price, CultureInfo.InvariantCulture))
     End Sub
+
+    Private Shared Sub LimitOrderQuantityInput(textBox As TextBox, setText As Action(Of TextBox, String))
+        Dim value = textBox.Text.Trim()
+        Dim separator = Math.Max(value.LastIndexOf("."c), value.LastIndexOf(","c))
+        If (separator < 0 OrElse value.Length - separator <= 3) AndAlso
+           Not value.Contains("e", StringComparison.OrdinalIgnoreCase) Then Return
+
+        Dim quantity As Decimal
+        If Not TryReadFuturesDecimal(value, quantity) Then Return
+        Dim culture = If(value.Contains(","c), CultureInfo.GetCultureInfo("pt-BR"), CultureInfo.InvariantCulture)
+        Dim caret = textBox.SelectionStart
+        setText(textBox, FormatOrderQuantity(quantity, culture))
+        textBox.SelectionStart = Math.Min(caret, textBox.TextLength)
+    End Sub
+
+    Private Shared Function FormatOrderQuantity(quantity As Decimal, culture As CultureInfo) As String
+        Return Decimal.Round(quantity, 2, MidpointRounding.ToZero).ToString("0.00", culture)
+    End Function
 
     Private Sub UpdateSpotOrderLinkedValue()
         If _spotOrderInputMode = "Notional" Then
@@ -9813,8 +9860,9 @@ BuildSpotBotGrid:
             If filledPriceFallback <= 0D Then
                 TryReadFuturesDecimal(_txtSpotOrderCurrentPrice.Text, filledPriceFallback)
             End If
+            Await RefreshSpotOrderCashAsync()
             Await RefreshSpotPortfolioAfterFilledOrderAsync(orderResponse, exchange, filledPriceFallback)
-            Await LoadSpotOrdersAsync()
+            Await LoadSpotOrdersAsync(waitForCurrentLoad:=True)
             MessageBox.Show($"Ordem enviada para {exchange}.", "Ordem Spot", MessageBoxButtons.OK, MessageBoxIcon.Information)
         Catch ex As Exception
             MessageBox.Show(
@@ -10990,7 +11038,7 @@ BuildSpotBotGrid:
             Await LoadFuturesPositionsAsync()
 
             If PanelFuturos.Visible Then
-                Await LoadFuturesOrdersAsync()
+                Await LoadFuturesOrdersAsync(waitForCurrentLoad:=True)
             End If
             MessageBox.Show($"Ordem de fechamento enviada para {exchange}.", "Fechar posição", MessageBoxButtons.OK, MessageBoxIcon.Information)
         Catch ex As Exception
@@ -11259,12 +11307,7 @@ BuildSpotBotGrid:
                 _spotBotUniverseRefreshTimer.Stop()
             End If
             _spotBotUniverseNextRefreshUtc = DateTime.MinValue
-            Dim closingRunId = _spotTradeBot.ActiveRunId
             _spotTradeBot.Stop()
-            Try
-                ExportSpotBotExecutionSnapshots(closingRunId)
-            Catch
-            End Try
             Await _binanceWs.StopAsync()
             Await _gateWs.StopAsync()
             Await _binanceSpotUserWs.StopAsync()

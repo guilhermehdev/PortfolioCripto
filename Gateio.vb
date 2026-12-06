@@ -19,7 +19,8 @@ Public Class Gateio
         Return assets.GetValueOrDefault(symbol.Trim().ToUpperInvariant(), 0D)
     End Function
 
-    Public Async Function GATE_GetAllSpotAssets() As Task(Of Dictionary(Of String, Decimal))
+    Public Async Function GATE_GetAllSpotAssets(
+        Optional availableAssets As Dictionary(Of String, Decimal) = Nothing) As Task(Of Dictionary(Of String, Decimal))
 
         Dim endpoint = "/api/v4/spot/accounts"
         Dim url = "https://api.gateio.ws" & endpoint
@@ -109,6 +110,7 @@ Public Class Gateio
                         CultureInfo.InvariantCulture)
 
                 Dim total As Decimal = free + locked
+                If availableAssets IsNot Nothing AndAlso free > 0D Then availableAssets(currency) = free
 
                 If total <> 0D Then
                     result(currency) = total

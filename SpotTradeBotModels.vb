@@ -104,6 +104,7 @@ End Class
 
 Public NotInheritable Class SpotBotStrategySignal
     Public Property GridBuyLevel As Decimal
+    Public Property GridTargetCeiling As Decimal
     Public Property Strategy As SpotBotStrategyKind
     Public Property Direction As SpotBotSignalDirection
     Public Property Confidence As Decimal
@@ -119,6 +120,7 @@ End Class
 
 Public NotInheritable Class SpotBotSignal
     Public Property GridBuyLevel As Decimal
+    Public Property GridTargetCeiling As Decimal
     Public Property Symbol As String = String.Empty
     Public Property TimestampUtc As DateTime
     Public Property Price As Decimal
@@ -412,6 +414,7 @@ Public NotInheritable Class SpotBotBitcoinFlushStatus
 End Class
 
 Public NotInheritable Class SpotBotSimulationSnapshot
+    Public Property GridEntryDiagnostics As New Dictionary(Of String, Long)(StringComparer.Ordinal)
     Public Property StartingQuote As Decimal
     Public Property QuoteBalance As Decimal
     Public Property OpenValue As Decimal
@@ -449,11 +452,16 @@ Public NotInheritable Class SpotBotStopObservation
     Public Property TriggerUtc As DateTime
     Public Property TriggerPrice As Decimal
     Public Property BestBid As Decimal?
+    Public Property BidDepthQuote As Decimal?
     Public Property BookAgeMs As Double?
 End Class
 
 Public NotInheritable Class SpotBotSimulationTrade
     Public Property StopObservation As SpotBotStopObservation
+    Public Property ExitReferencePrice As Decimal?
+    Public Property ExitBid As Decimal?
+    Public Property ExitBidDepthQuote As Decimal?
+    Public Property ExitBookAgeMs As Double?
     Public Property Symbol As String = String.Empty
     Public Property Strategy As String = String.Empty
     Public Property ExitReason As String = String.Empty
@@ -463,6 +471,16 @@ Public NotInheritable Class SpotBotSimulationTrade
     Public Property CostBasis As Decimal
     Public Property GrossProceeds As Decimal
     Public Property Fees As Decimal
+    Public ReadOnly Property EntryFee As Decimal
+        Get
+            Return Math.Max(0D, CostBasis - Quantity * EntryPrice)
+        End Get
+    End Property
+    Public ReadOnly Property TotalFees As Decimal
+        Get
+            Return EntryFee + Fees
+        End Get
+    End Property
     Public Property Pnl As Decimal
     Public Property SupportPrice As Decimal
     Public Property InitialStopPrice As Decimal
@@ -863,7 +881,7 @@ Public NotInheritable Class SpotBotWalkForwardSummary
             Else
                 TestTrades += 1
                 TestPnl += trade.Pnl
-                TestFees += trade.Fees
+                TestFees += trade.TotalFees
                 If trade.Pnl > 0D Then TestWinningTrades += 1
             End If
         Next

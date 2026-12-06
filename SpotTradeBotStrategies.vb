@@ -1145,7 +1145,7 @@ Public NotInheritable Class SpotBotGridAdaptiveStrategy
         If configuration.GridV2EmaFilterEnabled AndAlso regimeCandles IsNot Nothing Then
             Dim regimeReason As String = String.Empty
             If Not IsLateralByEma(regimeCandles, configuration, regimeReason) Then
-                Return HoldSignal(regimeReason)
+                Return HoldSignal($"grade pausada: filtro EMA 15m ({regimeReason})")
             End If
         End If
 
@@ -1280,7 +1280,13 @@ Public NotInheritable Class SpotBotGridAdaptiveStrategy
             Dim stopPrice = Math.Max(0D, Math.Min(structuralStopPrice, minimumStopPrice))
             Dim maximumStopPrice = latest * (1D - maximumStopPercent / 100D)
             stopPrice = Math.Max(stopPrice, maximumStopPrice)
-            Dim stopDistancePercent = If(latest <= 0D, 0D, (latest - stopPrice) / latest * 100D)
+            Dim stopDistancePercent = (latest - stopPrice) / latest * 100D
+            Dim grossTarget = latest * (1D + Math.Max(spacingPercent, stopDistancePercent * 1.5D) / 100D)
+            Dim configuredFee = If(configuration.SimulationUseTakerFee, configuration.SimulationTakerFeeRate, configuration.SimulationMakerFeeRate)
+            Dim fee = If(configuredFee > 0D, configuredFee, configuration.SimulationFeeRate)
+            Dim executionCost = SpotTradeBotEngine.EstimateGridExitDrag(configuration, window)
+            Dim netTarget = SpotTradeBotEngine.MinimumNetGridTarget(latest, stopPrice, fee, executionCost)
+            Dim plannedTarget = Math.Max(grossTarget, netTarget)
             Return New SpotBotStrategySignal With {
                 .Strategy = Kind,
                 .Direction = SpotBotSignalDirection.Buy,
@@ -1289,7 +1295,8 @@ Public NotInheritable Class SpotBotGridAdaptiveStrategy
                 .EntryPrice = latest,
                 .StopPrice = stopPrice,
                 .GridBuyLevel = buyLevel,
-                .TakeProfitPrice = latest * (1D + Math.Max(spacingPercent, stopDistancePercent * 1.5D) / 100D),
+                .TakeProfitPrice = plannedTarget,
+                .GridTargetCeiling = highest,
                 .SupportPrice = supportPrice,
                 .GridManaged = True,
                 .GridSpacingPercent = spacingPercent,
@@ -1393,7 +1400,7 @@ Public NotInheritable Class SpotBotGridAdaptiveStrategy
 
         Dim latest = candles(candles.Count - 1).Close
         If latest <= 0D Then
-            reason = "grade pausada: preço M5 inválido para filtro EMA"
+            reason = "preço inválido para filtro EMA"
             Return False
         End If
 
@@ -1401,7 +1408,7 @@ Public NotInheritable Class SpotBotGridAdaptiveStrategy
         Dim slow = CalculateEma(candles, slowPeriod)
         Dim previousSlow = CalculateEma(candles.Take(candles.Count - 2).ToList(), slowPeriod)
         If slow <= 0D OrElse previousSlow <= 0D Then
-            reason = "grade pausada: EMA M5 inválida"
+            reason = "EMA inválida"
             Return False
         End If
 
@@ -1410,7 +1417,7 @@ Public NotInheritable Class SpotBotGridAdaptiveStrategy
         Dim maxSpread = Math.Max(0.01D, configuration.GridV2EmaMaxSpreadPercent)
         Dim maxSlope = Math.Max(0.01D, configuration.GridV2EmaMaxSlopePercent)
         If spreadPercent > maxSpread OrElse slopePercent > maxSlope Then
-            reason = $"grade pausada: EMA {fastPeriod}/{slowPeriod} M5 indica tendência (distância {spreadPercent:0.##}%, inclinação {slopePercent:0.##}%)"
+            reason = $"EMA {fastPeriod}/{slowPeriod} indica tendência (distância {spreadPercent:0.##}%, inclinação {slopePercent:0.##}%)"
             Return False
         End If
 
