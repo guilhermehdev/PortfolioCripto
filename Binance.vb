@@ -1,4 +1,4 @@
-﻿Imports System.Globalization
+Imports System.Globalization
 Imports System.IO
 Imports System.Net.Http
 Imports System.Net.Http.Headers
@@ -50,6 +50,7 @@ Public Class BinanceSpotSymbolFilters
     Public Property StepSize As Decimal
     Public Property MinNotional As Decimal
     Public Property TickSize As Decimal
+    Friend Property LimitQuantityRules As ManualOrderQuantityRules
 End Class
 
 Public Class BinanceSpotUniverseCandidate
@@ -404,7 +405,8 @@ Public Class Binance
         side As String,
         orderType As String,
         quantity As Decimal,
-        Optional limitPrice As Decimal = 0D) As Task(Of String)
+        Optional limitPrice As Decimal = 0D,
+        Optional confirmedFilters As BinanceSpotSymbolFilters = Nothing) As Task(Of String)
 
         Dim normalizedSymbol = symbol?.Trim().ToUpperInvariant()
         Dim normalizedSide = side?.Trim().ToUpperInvariant()
@@ -430,7 +432,7 @@ Public Class Binance
             Throw New ArgumentException("O preço limite deve ser maior que zero.", NameOf(limitPrice))
         End If
 
-        Dim filters = Await BINANCE_GetSpotSymbolFiltersAsync(normalizedSymbol)
+        Dim filters = If(confirmedFilters, Await BINANCE_GetSpotSymbolFiltersAsync(normalizedSymbol))
         If filters IsNot Nothing Then
             If filters.MinQuantity > 0D AndAlso quantity < filters.MinQuantity Then
                 Throw New ArgumentException(
@@ -460,7 +462,7 @@ Public Class Binance
             "symbol=" & Uri.EscapeDataString(normalizedSymbol),
             "side=" & normalizedSide,
             "type=" & normalizedType,
-            "quantity=" & quantity.ToString("0.################", CultureInfo.InvariantCulture),
+            "quantity=" & ManualOrderQuantity.Format(quantity),
             "recvWindow=60000"
         }
 
@@ -556,25 +558,12 @@ Public Class Binance
             Throw New ArgumentException("O valor em USDT deve ser maior que zero.", NameOf(quoteAmount))
         End If
 
-        Dim filters = Await BINANCE_GetSpotSymbolFiltersAsync(normalizedSymbol)
-        If filters IsNot Nothing AndAlso
-           filters.MinNotional > 0D AndAlso
-           quoteAmount < filters.MinNotional Then
-            Throw New ArgumentException(
-                $"O valor mínimo da ordem para {normalizedSymbol} é ${filters.MinNotional.ToString("0.##", CultureInfo.InvariantCulture)}.")
-        End If
-
-        Dim parameters As New List(Of String) From {
-            "symbol=" & Uri.EscapeDataString(normalizedSymbol),
-            "side=BUY",
-            "type=MARKET",
-            "quoteOrderQty=" & quoteAmount.ToString("0.################", CultureInfo.InvariantCulture),
-            "recvWindow=60000"
-        }
+        Dim info = Await GetSpotSymbolInfoAsync(normalizedSymbol)
+        Dim parameters = SpotMarketBuyQuantity.BinanceParameters(normalizedSymbol, info, quoteAmount)
 
         Dim json = Await QuerySignedAsync(
             "/api/v3/order",
-            String.Join("&", parameters),
+            parameters,
             httpMethod:="POST")
 
         If String.IsNullOrWhiteSpace(json) Then
@@ -589,50 +578,58 @@ Public Class Binance
         Return json
     End Function
 
-    Public Async Function BINANCE_GetSpotSymbolFiltersAsync(symbol As String) As Task(Of BinanceSpotSymbolFilters)
+    Public Async Function BINANCE_GetSpotSymbolFiltersAsync(symbol As String,
+                                                           Optional includeManualRules As Boolean = False) As Task(Of BinanceSpotSymbolFilters)
         Dim normalizedSymbol = symbol?.Trim().ToUpperInvariant()
         If String.IsNullOrWhiteSpace(normalizedSymbol) Then
             Return Nothing
         End If
 
         Try
-            Using client As New HttpClient()
-                Dim url = "https://api.binance.com/api/v3/exchangeInfo?symbol=" & Uri.EscapeDataString(normalizedSymbol)
-                Dim response = Await client.GetAsync(url)
-                If Not response.IsSuccessStatusCode Then
-                    Return Nothing
-                End If
+            Dim info = Await GetSpotSymbolInfoAsync(normalizedSymbol)
+            If info Is Nothing Then Return Nothing
+            Dim filters = New BinanceSpotSymbolFilters()
+            For Each symbolFilter In info("filters")
+                Dim filterType = symbolFilter("filterType")?.ToString()
+                Select Case filterType
+                    Case "LOT_SIZE"
+                        filters.MinQuantity = ParseDecimalInvariant(symbolFilter("minQty"))
+                        filters.StepSize = ParseDecimalInvariant(symbolFilter("stepSize"))
+                    Case "PRICE_FILTER"
+                        filters.TickSize = ParseDecimalInvariant(symbolFilter("tickSize"))
+                    Case "MIN_NOTIONAL", "NOTIONAL"
+                        Dim minNotional = ParseDecimalInvariant(symbolFilter("minNotional"))
+                        If minNotional > filters.MinNotional Then
+                            filters.MinNotional = minNotional
+                        End If
+                End Select
+            Next
 
-                Dim content = Await response.Content.ReadAsStringAsync()
-                Dim exchangeInfo = JObject.Parse(content)
-                Dim symbols = TryCast(exchangeInfo("symbols"), JArray)
-                If symbols Is Nothing OrElse symbols.Count = 0 Then
-                    Return Nothing
-                End If
-
-                Dim filters = New BinanceSpotSymbolFilters()
-                For Each symbolFilter In symbols(0)("filters")
-                    Dim filterType = symbolFilter("filterType")?.ToString()
-                    Select Case filterType
-                        Case "LOT_SIZE"
-                            filters.MinQuantity = ParseDecimalInvariant(symbolFilter("minQty"))
-                            filters.StepSize = ParseDecimalInvariant(symbolFilter("stepSize"))
-                        Case "PRICE_FILTER"
-                            filters.TickSize = ParseDecimalInvariant(symbolFilter("tickSize"))
-                        Case "MIN_NOTIONAL", "NOTIONAL"
-                            Dim minNotional = ParseDecimalInvariant(symbolFilter("minNotional"))
-                            If minNotional > filters.MinNotional Then
-                                filters.MinNotional = minNotional
-                            End If
-                    End Select
-                Next
-
-                Return filters
-            End Using
+            If includeManualRules Then filters.LimitQuantityRules = ManualOrderQuantityRules.FromBinanceLimit(info)
+            Return filters
         Catch ex As Exception
             Debug.WriteLine("Erro lendo filtros da ordem Spot: " & ex.Message)
             Return Nothing
         End Try
+    End Function
+
+    Private Shared Async Function GetSpotSymbolInfoAsync(symbol As String) As Task(Of JToken)
+        Using client As New HttpClient() With {.Timeout = TimeSpan.FromSeconds(15)}
+            Dim url = "https://api.binance.com/api/v3/exchangeInfo?symbol=" & Uri.EscapeDataString(symbol)
+            Dim raw = Await client.GetStringAsync(url)
+            Dim symbols = TryCast(JObject.Parse(raw)("symbols"), JArray)
+            Return symbols?.FirstOrDefault(Function(item) String.Equals(CStr(item("symbol")), symbol, StringComparison.OrdinalIgnoreCase))
+        End Using
+    End Function
+
+    Friend Async Function BINANCE_GetFuturesLimitQuantityRulesAsync(symbol As String) As Task(Of ManualOrderQuantityRules)
+        Using client As New HttpClient() With {.Timeout = TimeSpan.FromSeconds(15)}
+            Dim raw = Await client.GetStringAsync("https://fapi.binance.com/fapi/v1/exchangeInfo")
+            Dim symbols = TryCast(JObject.Parse(raw)("symbols"), JArray)
+            If symbols Is Nothing Then Return Nothing
+            Dim info = symbols.FirstOrDefault(Function(item) String.Equals(CStr(item("symbol")), symbol, StringComparison.OrdinalIgnoreCase))
+            Return ManualOrderQuantityRules.FromBinanceLimit(info)
+        End Using
     End Function
 
     Public Async Function BINANCE_GetSpotKlinesAsync(
@@ -962,7 +959,7 @@ Public Class Binance
             "positionSide=" & normalizedPositionSide,
             "type=LIMIT",
             "timeInForce=GTC",
-            "quantity=" & quantity.ToString("0.################", CultureInfo.InvariantCulture),
+            "quantity=" & ManualOrderQuantity.Format(quantity),
             "price=" & limitPrice.ToString("0.################", CultureInfo.InvariantCulture),
             "recvWindow=60000"
         })

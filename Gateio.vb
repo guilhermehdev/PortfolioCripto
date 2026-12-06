@@ -354,6 +354,41 @@ Public Class Gateio
         End Select
     End Function
 
+    Friend Async Function GATE_GetSpotLimitQuantityRulesAsync(symbol As String, side As String) As Task(Of ManualOrderQuantityRules)
+        Return ParseSpotLimitQuantityRules(Await GetSpotPairInfoAsync(ToGatePair(symbol)), side)
+    End Function
+
+    Friend Async Function GATE_CreateSpotMarketBuyByQuoteAsync(symbol As String, quoteAmount As Decimal) As Task(Of String)
+        Dim pair = ToGatePair(symbol)
+        Dim info = Await GetSpotPairInfoAsync(pair)
+        Dim body = SpotMarketBuyQuantity.GatePayload(pair, info, quoteAmount)
+        Return Await SendSignedSpotAsync("POST", "/api/v4/spot/orders", String.Empty, body.ToString(Newtonsoft.Json.Formatting.None))
+    End Function
+
+    Private Shared Async Function GetSpotPairInfoAsync(pair As String) As Task(Of JObject)
+        Using client As New HttpClient() With {.Timeout = TimeSpan.FromSeconds(15)}
+            Dim raw = Await client.GetStringAsync("https://api.gateio.ws/api/v4/spot/currency_pairs/" & Uri.EscapeDataString(pair))
+            Return JObject.Parse(raw)
+        End Using
+    End Function
+
+    Friend Shared Function ParseSpotLimitQuantityRules(data As JObject, side As String) As ManualOrderQuantityRules
+        Dim status = CStr(data("trade_status"))
+        If status <> "tradable" AndAlso status <> If(side = "BUY", "buyable", "sellable") Then Return Nothing
+        Dim precision = ManualOrderQuantity.ReadRule(data, "amount_precision")
+        If precision < 0D OrElse precision > 28D OrElse precision <> Decimal.Truncate(precision) Then Return Nothing
+        Dim stepSize As Decimal = 1D
+        For digits As Integer = 1 To CInt(precision)
+            stepSize /= 10D
+        Next
+        Return New ManualOrderQuantityRules With {
+            .StepSize = stepSize,
+            .MinQuantity = ManualOrderQuantity.ReadRule(data, "min_base_amount", optionalRule:=True),
+            .MaxQuantity = ManualOrderQuantity.ReadRule(data, "max_base_amount", optionalRule:=True),
+            .MinNotional = ManualOrderQuantity.ReadRule(data, "min_quote_amount", optionalRule:=True),
+            .MaxNotional = ManualOrderQuantity.ReadRule(data, "max_quote_amount", optionalRule:=True)}
+    End Function
+
     Public Async Function GATE_CreateSpotOrderAsync(
         symbol As String,
         side As String,
@@ -381,7 +416,7 @@ Public Class Gateio
             {"type", normalizedType},
             {"account", "spot"},
             {"side", normalizedSide},
-            {"amount", quantity.ToString("0.########", CultureInfo.InvariantCulture)},
+            {"amount", If(normalizedType = "limit", ManualOrderQuantity.Format(quantity), quantity.ToString("0.########", CultureInfo.InvariantCulture))},
             {"price", If(normalizedType = "limit", limitPrice.ToString("0.########", CultureInfo.InvariantCulture), "0")},
             {"time_in_force", If(normalizedType = "limit", "gtc", "ioc")}
         }

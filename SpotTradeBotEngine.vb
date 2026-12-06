@@ -7,20 +7,10 @@ Public NotInheritable Class SpotTradeBotEngine
     Private ReadOnly _sync As New Object()
     Private ReadOnly _strategies As New Dictionary(Of SpotBotStrategyKind, ISpotBotStrategy)()
     Private ReadOnly _priceHistory As New Dictionary(Of String, List(Of SpotBotPricePoint))(StringComparer.OrdinalIgnoreCase)
-    Private ReadOnly _rsiCandleHistory As New Dictionary(Of String, List(Of SpotBotPricePoint))(StringComparer.OrdinalIgnoreCase)
-    Private ReadOnly _rsiCurrentCandles As New Dictionary(Of String, RsiCandleState)(StringComparer.OrdinalIgnoreCase)
-    Private ReadOnly _bollingerCandleHistory As New Dictionary(Of String, List(Of SpotBotPricePoint))(StringComparer.OrdinalIgnoreCase)
-    Private ReadOnly _bollingerCurrentCandles As New Dictionary(Of String, CandleState)(StringComparer.OrdinalIgnoreCase)
-    Private ReadOnly _waveCandleHistory As New Dictionary(Of String, List(Of SpotBotPricePoint))(StringComparer.OrdinalIgnoreCase)
-    Private ReadOnly _waveCurrentCandles As New Dictionary(Of String, CandleState)(StringComparer.OrdinalIgnoreCase)
-    Private ReadOnly _valueZoneM2CandleHistory As New Dictionary(Of String, List(Of SpotBotPricePoint))(StringComparer.OrdinalIgnoreCase)
-    Private ReadOnly _valueZoneM5CandleHistory As New Dictionary(Of String, List(Of SpotBotPricePoint))(StringComparer.OrdinalIgnoreCase)
-    Private ReadOnly _valueZoneM2CurrentCandles As New Dictionary(Of String, CandleState)(StringComparer.OrdinalIgnoreCase)
-    Private ReadOnly _valueZoneM5CurrentCandles As New Dictionary(Of String, CandleState)(StringComparer.OrdinalIgnoreCase)
-    Private ReadOnly _gridRegimeM15CandleHistory As New Dictionary(Of String, List(Of SpotBotPricePoint))(StringComparer.OrdinalIgnoreCase)
-    Private ReadOnly _gridRegimeM15CurrentCandles As New Dictionary(Of String, CandleState)(StringComparer.OrdinalIgnoreCase)
-    Private ReadOnly _gridMacroH1CandleHistory As New Dictionary(Of String, List(Of SpotBotPricePoint))(StringComparer.OrdinalIgnoreCase)
-    Private ReadOnly _gridMacroH1CurrentCandles As New Dictionary(Of String, CandleState)(StringComparer.OrdinalIgnoreCase)
+    Private ReadOnly _closedCandles As New Dictionary(Of (String, Integer), SortedList(Of DateTime, SpotBotPricePoint))()
+    Private ReadOnly _evaluatedCandles As New Dictionary(Of (String, Integer), DateTime)()
+    Private Shared ReadOnly NativeCandleIntervals As New Dictionary(Of String, Integer)(StringComparer.OrdinalIgnoreCase) From {
+        {"1m", 1}, {"5m", 5}, {"15m", 15}, {"1h", 60}, {"4h", 240}, {"1d", 1440}}
     Private ReadOnly _bitcoinFlushCandleHistory As New List(Of SpotBotPricePoint)()
     Private ReadOnly _bitcoinDailyCandleHistory As New List(Of SpotBotPricePoint)()
     Private ReadOnly _lastSignals As New Dictionary(Of String, DateTime)(StringComparer.OrdinalIgnoreCase)
@@ -49,7 +39,6 @@ Public NotInheritable Class SpotTradeBotEngine
     Private _simulationLastAction As String = String.Empty
     Private _marketDataAvailable As Boolean = True
     Private _activeExecutionSnapshot As SpotBotExecutionSnapshot
-    Private _activeCandleVolume As Decimal
     Private _running As Boolean
     Private _activeRunId As Long
     Private ReadOnly _persistRuns As Boolean
@@ -422,20 +411,8 @@ Public NotInheritable Class SpotTradeBotEngine
         SyncLock _sync
             If String.IsNullOrWhiteSpace(symbol) Then
                 _priceHistory.Clear()
-                _rsiCandleHistory.Clear()
-                _rsiCurrentCandles.Clear()
-                _bollingerCandleHistory.Clear()
-                _bollingerCurrentCandles.Clear()
-                _waveCandleHistory.Clear()
-                _waveCurrentCandles.Clear()
-                _valueZoneM2CandleHistory.Clear()
-                _valueZoneM5CandleHistory.Clear()
-                _valueZoneM2CurrentCandles.Clear()
-                _valueZoneM5CurrentCandles.Clear()
-                _gridRegimeM15CandleHistory.Clear()
-                _gridRegimeM15CurrentCandles.Clear()
-                _gridMacroH1CandleHistory.Clear()
-                _gridMacroH1CurrentCandles.Clear()
+                _closedCandles.Clear()
+                _evaluatedCandles.Clear()
                 _bitcoinFlushCandleHistory.Clear()
                 _bitcoinDailyCandleHistory.Clear()
                 _lastSignals.Clear()
@@ -464,20 +441,10 @@ Public NotInheritable Class SpotTradeBotEngine
             Else
                 Dim normalized = NormalizeSymbol(symbol)
                 _priceHistory.Remove(normalized)
-                _rsiCandleHistory.Remove(normalized)
-                _rsiCurrentCandles.Remove(normalized)
-                _bollingerCandleHistory.Remove(normalized)
-                _bollingerCurrentCandles.Remove(normalized)
-                _waveCandleHistory.Remove(normalized)
-                _waveCurrentCandles.Remove(normalized)
-                _valueZoneM2CandleHistory.Remove(normalized)
-                _valueZoneM5CandleHistory.Remove(normalized)
-                _valueZoneM2CurrentCandles.Remove(normalized)
-                _valueZoneM5CurrentCandles.Remove(normalized)
-                _gridRegimeM15CandleHistory.Remove(normalized)
-                _gridRegimeM15CurrentCandles.Remove(normalized)
-                _gridMacroH1CandleHistory.Remove(normalized)
-                _gridMacroH1CurrentCandles.Remove(normalized)
+                For Each key In _closedCandles.Keys.Where(Function(item) item.Item1 = normalized).ToArray()
+                    _closedCandles.Remove(key)
+                    _evaluatedCandles.Remove(key)
+                Next
                 If String.Equals(normalized, "BTC", StringComparison.OrdinalIgnoreCase) Then
                     _bitcoinFlushCandleHistory.Clear()
                     _bitcoinDailyCandleHistory.Clear()
@@ -689,190 +656,244 @@ Public NotInheritable Class SpotTradeBotEngine
             .Limit = Math.Max(30, Math.Min(1000, limit))})
     End Sub
 
-    Private Sub SeedHistoricalCandlesLocked(
-        symbol As String,
-        interval As String,
-        candles As IReadOnlyList(Of DcaCandle),
-        configuration As SpotBotConfiguration)
-
-        Dim points = candles.
-            Where(Function(item) item IsNot Nothing AndAlso item.Close > 0D).
-            Select(Function(item) New SpotBotPricePoint(
-                DateTime.SpecifyKind(item.StartUtc, DateTimeKind.Utc),
-                item.Close,
-                item.Open,
-                item.High,
-                item.Low,
-                item.Volume)).
-            OrderBy(Function(item) item.TimestampUtc).
-            ToList()
-
-        If points.Count = 0 Then Return
-
-        Select Case interval.ToLowerInvariant()
-            Case "1m"
-                If String.Equals(symbol, "BTC", StringComparison.OrdinalIgnoreCase) AndAlso
-                   configuration.BitcoinFlushProtectionEnabled Then
-                    _bitcoinFlushCandleHistory.Clear()
-                    Dim protectionHistoryLimit = Math.Max(
-                        60,
-                        Math.Max(
-                            configuration.BitcoinFlushLookbackMinutes + configuration.BitcoinFlushVolumeLookback + 5,
-                            configuration.MaximumPriceHistory))
-                    _bitcoinFlushCandleHistory.AddRange(
-                        points.Skip(Math.Max(0, points.Count - protectionHistoryLimit)))
-                End If
-
-                ReplaceHistoryLocked(_priceHistory, symbol, points, configuration.MaximumPriceHistory)
-                ReplaceHistoryLocked(_rsiCandleHistory, symbol, points, configuration.MaximumPriceHistory)
-                _rsiCurrentCandles(symbol) = New RsiCandleState With {
-                    .StartUtc = TruncateToMinute(DateTime.UtcNow),
-                    .Open = points.Last().Close,
-                    .High = points.Last().Close,
-                    .Low = points.Last().Close,
-                    .Close = points.Last().Close}
-
-                If configuration.EnabledStrategies.Contains(SpotBotStrategyKind.ValueZonePullback) OrElse
-                   (configuration.EnabledStrategies.Contains(SpotBotStrategyKind.GridAdaptive) AndAlso
-                    configuration.GridV2BtcMildDeclineEnabled) Then
-                    Dim twoMinutePoints = AggregateCandlePoints(points, 2)
-                    ReplaceHistoryLocked(_valueZoneM2CandleHistory, symbol, twoMinutePoints, configuration.MaximumPriceHistory)
-                    _valueZoneM2CurrentCandles(symbol) = CreateCandleState(
-                        TruncateToFixedInterval(points.Last().TimestampUtc, 2).AddMinutes(2),
-                        points.Last().Close)
-                End If
-
-            Case "1d"
-                If String.Equals(symbol, "BTC", StringComparison.OrdinalIgnoreCase) AndAlso
-                    (configuration.BitcoinFlushProtectionEnabled OrElse
-                     configuration.BitcoinDailyProtectionEnabled OrElse
-                     configuration.BitcoinCrisisProtectionEnabled OrElse
-                     configuration.GridV2BtcMildDeclineEnabled) Then
-                    _bitcoinDailyCandleHistory.Clear()
-                    Dim dailyHistoryLimit = Math.Max(30, Math.Min(365, configuration.MaximumPriceHistory))
-                    _bitcoinDailyCandleHistory.AddRange(
-                        points.Skip(Math.Max(0, points.Count - dailyHistoryLimit)))
-                    EvaluateBitcoinCrisisFromHistoryLocked(configuration)
-                End If
-
-                If configuration.EnabledStrategies.Contains(SpotBotStrategyKind.BollingerMeanReversion) OrElse
-                   configuration.EnabledStrategies.Contains(SpotBotStrategyKind.BaseOriginalProtected) OrElse
-                   configuration.EnabledStrategies.Contains(SpotBotStrategyKind.BnfContrarian) Then
-                    ReplaceHistoryLocked(_bollingerCandleHistory, symbol, points, configuration.MaximumPriceHistory)
-                    _bollingerCurrentCandles(symbol) = CreateCandleState(
-                        TruncateToBollingerInterval(DateTime.UtcNow, 1440),
-                        points.Last().Close)
-                End If
-
-                If configuration.EnabledStrategies.Contains(SpotBotStrategyKind.WavePullback) OrElse
-                   configuration.EnabledStrategies.Contains(SpotBotStrategyKind.BreakoutRetest) Then
-                    ReplaceHistoryLocked(_waveCandleHistory, symbol, points, configuration.MaximumPriceHistory)
-                    _waveCurrentCandles(symbol) = CreateCandleState(
-                        TruncateToBollingerInterval(DateTime.UtcNow, 1440),
-                        points.Last().Close)
-                End If
-
-            Case "5m"
-                ReplaceHistoryLocked(_valueZoneM5CandleHistory, symbol, points, configuration.MaximumPriceHistory)
-                _valueZoneM5CurrentCandles(symbol) = CreateCandleState(
-                    TruncateToFixedInterval(points.Last().TimestampUtc, 5).AddMinutes(5),
-                    points.Last().Close)
-
-            Case "15m"
-                ReplaceHistoryLocked(_gridRegimeM15CandleHistory, symbol, points, configuration.MaximumPriceHistory)
-                _gridRegimeM15CurrentCandles(symbol) = CreateCandleState(
-                    TruncateToFixedInterval(points.Last().TimestampUtc, 15).AddMinutes(15),
-                    points.Last().Close)
-
-            Case "1h"
-                ReplaceHistoryLocked(_gridMacroH1CandleHistory, symbol, points, configuration.MaximumPriceHistory)
-                _gridMacroH1CurrentCandles(symbol) = CreateCandleState(
-                    TruncateToFixedInterval(points.Last().TimestampUtc, 60).AddMinutes(60),
-                    points.Last().Close)
-
-            Case "4h"
-                Dim slowIntervalMinutes = 240
-                If configuration.EnabledStrategies.Contains(SpotBotStrategyKind.BollingerMeanReversion) OrElse
-                   configuration.EnabledStrategies.Contains(SpotBotStrategyKind.BaseOriginalProtected) OrElse
-                   configuration.EnabledStrategies.Contains(SpotBotStrategyKind.BnfContrarian) Then
-                    ReplaceHistoryLocked(_bollingerCandleHistory, symbol, points, configuration.MaximumPriceHistory)
-                    _bollingerCurrentCandles(symbol) = CreateCandleState(
-                        TruncateToBollingerInterval(DateTime.UtcNow, slowIntervalMinutes),
-                        points.Last().Close)
-                End If
-
-                If configuration.EnabledStrategies.Contains(SpotBotStrategyKind.WavePullback) OrElse
-                   configuration.EnabledStrategies.Contains(SpotBotStrategyKind.BreakoutRetest) Then
-                    ReplaceHistoryLocked(_waveCandleHistory, symbol, points, configuration.MaximumPriceHistory)
-                    _waveCurrentCandles(symbol) = CreateCandleState(
-                        TruncateToBollingerInterval(DateTime.UtcNow, slowIntervalMinutes),
-                        points.Last().Close)
-                End If
-        End Select
-    End Sub
-
-    Private Shared Sub ReplaceHistoryLocked(
-        target As Dictionary(Of String, List(Of SpotBotPricePoint)),
-        symbol As String,
-        points As IEnumerable(Of SpotBotPricePoint),
-        maximum As Integer)
-
-        Dim history = points.
-            Where(Function(item) item IsNot Nothing AndAlso item.Close > 0D).
-            OrderBy(Function(item) item.TimestampUtc).
-            ToList()
-        Dim limit = Math.Max(30, maximum)
-        If history.Count > limit Then
-            history.RemoveRange(0, history.Count - limit)
-        End If
-        target(symbol) = history
-    End Sub
-
-    Private Shared Function AggregateCandlePoints(
-        points As IReadOnlyList(Of SpotBotPricePoint),
-        intervalMinutes As Integer) As List(Of SpotBotPricePoint)
-
-        Dim buckets As New Dictionary(Of DateTime, CandleAggregation)()
-        For Each point In points
-            If point Is Nothing OrElse point.Close <= 0D Then Continue For
-            Dim bucketStart = TruncateToFixedInterval(point.TimestampUtc, intervalMinutes)
-            Dim bucket As CandleAggregation = Nothing
-            If Not buckets.TryGetValue(bucketStart, bucket) Then
-                bucket = New CandleAggregation With {
-                    .StartUtc = bucketStart,
-                    .Open = point.Open,
-                    .High = point.High,
-                    .Low = point.Low,
-                    .Close = point.Close,
-                    .Volume = point.Volume}
-                buckets(bucketStart) = bucket
-            Else
-                bucket.High = Math.Max(bucket.High, point.High)
-                bucket.Low = Math.Min(bucket.Low, point.Low)
-                bucket.Close = point.Close
-                bucket.Volume += point.Volume
-            End If
-        Next
-
-        Return buckets.Values.
-            OrderBy(Function(item) item.StartUtc).
-            Select(Function(item) New SpotBotPricePoint(
-                item.StartUtc,
-                item.Close,
-                item.Open,
-                item.High,
-                item.Low,
-                item.Volume)).
-            ToList()
+    Public Function GetOfficialCandleIntervals() As IReadOnlyList(Of String)
+        SyncLock _sync
+            Return BuildWarmupRequirements(_configuration).Select(Function(item) item.Interval).ToArray()
+        End SyncLock
     End Function
 
-    Private Shared Function CreateCandleState(startUtc As DateTime, price As Decimal) As CandleState
-        Return New CandleState With {
-            .StartUtc = startUtc,
-            .Open = price,
-            .High = price,
-            .Low = price,
-            .Close = price}
+    Private Shared Function NeedsTwoMinuteCandles(configuration As SpotBotConfiguration) As Boolean
+        Return configuration.EnabledStrategies.Contains(SpotBotStrategyKind.ValueZonePullback) OrElse
+               (configuration.EnabledStrategies.Contains(SpotBotStrategyKind.GridAdaptive) AndAlso configuration.GridV2BtcMildDeclineEnabled)
+    End Function
+
+    Private Shared Function RequiredEntryIntervals(configuration As SpotBotConfiguration) As List(Of Integer)
+        Dim enabled = configuration.EnabledStrategies
+        Dim intervals As New List(Of Integer)()
+        If enabled.Contains(SpotBotStrategyKind.GridAdaptive) OrElse enabled.Contains(SpotBotStrategyKind.ValueZonePullback) OrElse
+           enabled.Contains(SpotBotStrategyKind.Rsi) Then intervals.Add(1)
+        If enabled.Contains(SpotBotStrategyKind.ValueZonePullback) Then intervals.Add(2)
+        If enabled.Contains(SpotBotStrategyKind.GridAdaptive) OrElse enabled.Contains(SpotBotStrategyKind.ValueZonePullback) Then intervals.Add(5)
+        If enabled.Contains(SpotBotStrategyKind.GridAdaptive) Then
+            intervals.Add(15)
+            If configuration.GridV2MacroFilterEnabled Then intervals.Add(60)
+        End If
+        If enabled.Contains(SpotBotStrategyKind.BollingerMeanReversion) OrElse
+           enabled.Contains(SpotBotStrategyKind.BaseOriginalProtected) OrElse enabled.Contains(SpotBotStrategyKind.BnfContrarian) OrElse
+           enabled.Contains(SpotBotStrategyKind.WavePullback) OrElse enabled.Contains(SpotBotStrategyKind.BreakoutRetest) Then
+            intervals.Add(If(configuration.BollingerCandleMinutes = 240, 240, 1440))
+        End If
+        Return intervals
+    End Function
+
+    Private Function HasMissingCandleLocked(symbol As String, interval As Integer, atUtc As DateTime) As Boolean
+        Dim history As SortedList(Of DateTime, SpotBotPricePoint) = Nothing
+        Dim expected = TruncateToFixedInterval(atUtc, interval).AddMinutes(-interval)
+        If Not _closedCandles.TryGetValue((symbol, interval), history) OrElse history.Count = 0 Then Return True
+        Dim last = LastClosedIndex(history, expected)
+        If last < 0 Then Return True
+        Dim first = Math.Max(0, last + 1 - Math.Max(60, _configuration.MaximumPriceHistory))
+        Return history.Keys(last) < expected OrElse
+               history.Keys(last) - history.Keys(first) > TimeSpan.FromMinutes(CDbl(last - first) * interval)
+    End Function
+
+    Public Function GetMissingOfficialCandleIntervals(symbol As String, atUtc As DateTime) As IReadOnlyList(Of String)
+        symbol = NormalizeSymbol(symbol)
+        SyncLock _sync
+            Dim expected = RequiredEntryIntervals(_configuration)
+            If IsBitcoinSymbol(symbol) Then
+                If _configuration.BitcoinFlushProtectionEnabled Then expected.Add(1)
+                If _configuration.BitcoinDailyProtectionEnabled OrElse _configuration.BitcoinCrisisProtectionEnabled OrElse
+                   _configuration.GridV2BtcMildDeclineEnabled OrElse _riskBrakeState = SpotBotRiskBrakeState.HardStop Then expected.Add(1440)
+            End If
+            Return NativeCandleIntervals.Where(Function(item) expected.Contains(item.Value) AndAlso
+                HasMissingCandleLocked(symbol, item.Value, atUtc)).Select(Function(item) item.Key).ToArray()
+        End SyncLock
+    End Function
+
+    Private Function SaveClosedCandleLocked(symbol As String, interval As Integer, point As SpotBotPricePoint) As Boolean
+        Dim key = (symbol, interval)
+        Dim history As SortedList(Of DateTime, SpotBotPricePoint) = Nothing
+        If Not _closedCandles.TryGetValue(key, history) Then
+            history = New SortedList(Of DateTime, SpotBotPricePoint)()
+            _closedCandles.Add(key, history)
+        End If
+        Dim limit = Math.Max(Math.Max(60, _configuration.MaximumPriceHistory), 1440 \ interval)
+        If history.ContainsKey(point.TimestampUtc) OrElse
+           (history.Count >= limit AndAlso point.TimestampUtc < history.Keys(0)) Then Return False
+        history.Add(point.TimestampUtc, point)
+        If history.Count > limit Then history.RemoveAt(0)
+        Return True
+    End Function
+
+    Private Function ClosedHistoryLocked(symbol As String, interval As Integer, Optional atUtc As DateTime? = Nothing) As IReadOnlyList(Of SpotBotPricePoint)
+        Dim history As SortedList(Of DateTime, SpotBotPricePoint) = Nothing
+        If Not _closedCandles.TryGetValue((symbol, interval), history) Then Return Array.Empty(Of SpotBotPricePoint)()
+        Dim count = If(atUtc.HasValue,
+                       LastClosedIndex(history, TruncateToFixedInterval(atUtc.GetValueOrDefault(), interval).AddMinutes(-interval)) + 1,
+                       history.Count)
+        Dim first = Math.Max(0, count - Math.Max(60, _configuration.MaximumPriceHistory))
+        Return history.Values.Skip(first).Take(count - first).ToArray()
+    End Function
+
+    Private Shared Function LastClosedIndex(history As SortedList(Of DateTime, SpotBotPricePoint), expected As DateTime) As Integer
+        Dim last = history.Count - 1
+        While last >= 0 AndAlso history.Keys(last) > expected
+            last -= 1
+        End While
+        Return last
+    End Function
+
+    Private Function ConsumeClosedCandleLocked(symbol As String, interval As Integer,
+                                               history As IReadOnlyList(Of SpotBotPricePoint)) As Boolean
+        If history.Count = 0 Then Return False
+        Dim key = (symbol, interval)
+        Dim previous As DateTime
+        Dim latest = history(history.Count - 1).TimestampUtc
+        If _evaluatedCandles.TryGetValue(key, previous) AndAlso latest <= previous Then Return False
+        _evaluatedCandles(key) = latest
+        Return True
+    End Function
+
+    Private Function TryAggregateClosedCandleLocked(symbol As String, sourceInterval As Integer, interval As Integer,
+                                                   startUtc As DateTime, atUtc As DateTime) As SpotBotPricePoint
+        Dim history As SortedList(Of DateTime, SpotBotPricePoint) = Nothing
+        If interval <= sourceInterval OrElse interval Mod sourceInterval <> 0 OrElse
+           Not _closedCandles.TryGetValue((symbol, sourceInterval), history) Then Return Nothing
+        Dim start = TruncateToFixedInterval(startUtc, interval)
+        Dim finish = start.AddMinutes(interval)
+        If finish > atUtc Then Return Nothing
+        Dim first As SpotBotPricePoint = Nothing
+        Dim last As SpotBotPricePoint = Nothing
+        Dim high As Decimal = 0D
+        Dim low As Decimal = Decimal.MaxValue
+        Dim volume As Decimal = 0D
+        For offset = 0 To interval - sourceInterval Step sourceInterval
+            Dim part As SpotBotPricePoint = Nothing
+            If Not history.TryGetValue(start.AddMinutes(offset), part) Then Return Nothing
+            If first Is Nothing Then first = part
+            last = part
+            high = Math.Max(high, part.High)
+            low = Math.Min(low, part.Low)
+            volume += part.Volume
+        Next
+        Return New SpotBotPricePoint(start, last.Close, first.Open, high, low, volume)
+    End Function
+
+    Private Sub SeedHistoricalCandlesLocked(symbol As String, interval As String, candles As IReadOnlyList(Of DcaCandle),
+                                            configuration As SpotBotConfiguration)
+        Dim minutes As Integer
+        If Not NativeCandleIntervals.TryGetValue(interval, minutes) Then Return
+        Dim nowUtc = DateTime.UtcNow
+        For Each candle In candles
+            Dim start = AsUtc(candle.StartUtc)
+            If start.AddMinutes(minutes) > nowUtc Then Continue For
+            Dim point As New SpotBotPricePoint(start, candle.Close, candle.Open, candle.High, candle.Low, candle.Volume)
+            If Not SaveClosedCandleLocked(symbol, minutes, point) Then Continue For
+            If minutes = 1 AndAlso NeedsTwoMinuteCandles(configuration) Then
+                Dim aggregate = TryAggregateClosedCandleLocked(symbol, minutes, 2, start, nowUtc)
+                If aggregate IsNot Nothing Then SaveClosedCandleLocked(symbol, 2, aggregate)
+            End If
+        Next
+        Dim history = ClosedHistoryLocked(symbol, minutes)
+        If Not _running Then ConsumeClosedCandleLocked(symbol, minutes, history)
+        If Not IsBitcoinSymbol(symbol) Then Return
+        If minutes = 1 Then MergeBitcoinHistoryLocked(_bitcoinFlushCandleHistory, history, Math.Max(60, configuration.MaximumPriceHistory))
+        If minutes = 1440 Then
+            MergeBitcoinHistoryLocked(_bitcoinDailyCandleHistory, history, Math.Max(30, Math.Min(365, configuration.MaximumPriceHistory)))
+            If Not _running Then EvaluateBitcoinCrisisFromHistoryLocked(configuration)
+        End If
+    End Sub
+
+    Private Shared Sub MergeBitcoinHistoryLocked(target As List(Of SpotBotPricePoint), recovered As IReadOnlyList(Of SpotBotPricePoint), limit As Integer)
+        Dim combined = target.Concat(recovered).GroupBy(Function(item) item.TimestampUtc).
+            Select(Function(group) group.First()).OrderByDescending(Function(item) item.TimestampUtc).Take(limit).Reverse().ToArray()
+        target.Clear()
+        target.AddRange(combined)
+    End Sub
+
+    Public Sub RecoverOfficialCandles(symbol As String, interval As String, candles As IReadOnlyList(Of DcaCandle))
+        If candles Is Nothing Then Return
+        SyncLock _sync
+            SeedHistoricalCandlesLocked(NormalizeSymbol(symbol), interval,
+                                        candles.Where(Function(item) item IsNot Nothing AndAlso item.IsClosed AndAlso item.Close > 0D).
+                                        OrderBy(Function(item) item.StartUtc).ToArray(), _configuration)
+        End SyncLock
+    End Sub
+
+    Private Shared Function AsUtc(value As DateTime) As DateTime
+        Return If(value.Kind = DateTimeKind.Unspecified, DateTime.SpecifyKind(value, DateTimeKind.Utc), value.ToUniversalTime())
+    End Function
+
+    Public Function ProcessClosedCandle(symbol As String, interval As String, startUtc As DateTime,
+                                        openPrice As Decimal, highPrice As Decimal, lowPrice As Decimal,
+                                        closePrice As Decimal, volume As Decimal,
+                                        Optional observedAtUtc As DateTime? = Nothing) As SpotBotBitcoinFlushStatus
+        Dim minutes As Integer
+        If interval Is Nothing OrElse Not NativeCandleIntervals.TryGetValue(interval, minutes) Then Return Nothing
+        Return ProcessClosedCandle(symbol, minutes, startUtc, openPrice, highPrice, lowPrice, closePrice,
+                                   volume, If(observedAtUtc, DateTime.UtcNow), Nothing)
+    End Function
+
+    Friend Function ProcessClosedCandle(symbol As String, interval As Integer, startUtc As DateTime,
+                                        openPrice As Decimal, highPrice As Decimal, lowPrice As Decimal,
+                                        closePrice As Decimal, volume As Decimal, observedAtUtc As DateTime,
+                                        derivedIntervals As IReadOnlyList(Of Integer)) As SpotBotBitcoinFlushStatus
+        symbol = NormalizeSymbol(symbol)
+        startUtc = AsUtc(startUtc)
+        Dim atUtc = AsUtc(observedAtUtc)
+        If String.IsNullOrWhiteSpace(symbol) OrElse interval <= 0 OrElse interval > 1440 OrElse
+           startUtc = DateTime.MinValue OrElse startUtc <> TruncateToFixedInterval(startUtc, interval) OrElse
+           startUtc.AddMinutes(interval) > atUtc OrElse
+           lowPrice <= 0D OrElse lowPrice > Math.Min(openPrice, closePrice) OrElse
+           highPrice < Math.Max(openPrice, closePrice) OrElse volume < 0D Then Return Nothing
+
+        Dim status As SpotBotBitcoinFlushStatus = Nothing
+        Dim bitcoinDailyClosed As Boolean
+        Dim runId As Long
+        SyncLock _sync
+            If Not _running AndAlso _riskBrakeState <> SpotBotRiskBrakeState.HardStop Then Return Nothing
+            Dim point As New SpotBotPricePoint(startUtc, closePrice, openPrice, highPrice, lowPrice, volume)
+            If Not SaveClosedCandleLocked(symbol, interval, point) Then Return Nothing
+            If IsBitcoinSymbol(symbol) Then
+                status = ObserveBitcoinCloseLocked(interval, point, atUtc)
+                bitcoinDailyClosed = interval = 1440 AndAlso status IsNot Nothing
+            End If
+
+            Dim aggregates = If(derivedIntervals, If(interval = 1 AndAlso NeedsTwoMinuteCandles(_configuration), {2}, Array.Empty(Of Integer)()))
+            For Each derived In aggregates
+                Dim aggregate = TryAggregateClosedCandleLocked(symbol, interval, derived, startUtc, atUtc)
+                If aggregate Is Nothing OrElse Not SaveClosedCandleLocked(symbol, derived, aggregate) Then Continue For
+                If IsBitcoinSymbol(symbol) AndAlso derived = 1440 Then
+                    status = ObserveBitcoinCloseLocked(derived, aggregate, atUtc)
+                    bitcoinDailyClosed = status IsNot Nothing
+                End If
+            Next
+            runId = _activeRunId
+        End SyncLock
+
+        ' O esquema legado de telemetria registra a série de 1 minuto.
+        If runId > 0 AndAlso interval = 1 Then
+            Try
+                SpotTradeBotRepository.SaveCandle(runId, symbol, startUtc, closePrice, openPrice, highPrice, lowPrice, volume)
+            Catch ex As Exception
+                Debug.WriteLine("Erro salvando candle oficial do TradeBot: " & ex.Message)
+            End Try
+        End If
+        If bitcoinDailyClosed Then TryAutoResumeAfterBitcoinRecovery(atUtc)
+        Return status
+    End Function
+
+    Private Function ObserveBitcoinCloseLocked(interval As Integer, point As SpotBotPricePoint,
+                                               atUtc As DateTime) As SpotBotBitcoinFlushStatus
+        If interval <> 1 AndAlso interval <> 1440 Then Return Nothing
+        Dim history = If(interval = 1, _bitcoinFlushCandleHistory, _bitcoinDailyCandleHistory)
+        If history.Count > 0 AndAlso point.TimestampUtc <= history(history.Count - 1).TimestampUtc Then
+            MergeBitcoinHistoryLocked(history, {point}, Math.Max(60, _configuration.MaximumPriceHistory))
+            Return Nothing
+        End If
+        Return ProcessBitcoinCandle(If(interval = 1, "1m", "1d"), point.TimestampUtc, point.Open, point.High,
+                                    point.Low, point.Close, point.Volume, True, atUtc)
     End Function
 
     Private Sub ResetBitcoinCrisisLocked()
@@ -1497,7 +1518,6 @@ Public NotInheritable Class SpotTradeBotEngine
         price As Decimal,
         Optional timestampUtc As DateTime = Nothing,
         Optional quoteVolume24h As Decimal = 0D,
-        Optional candleVolume As Decimal = 0D,
         Optional executionSnapshot As SpotBotExecutionSnapshot = Nothing) As SpotBotSignal
 
         Dim normalizedSymbol = NormalizeSymbol(symbol)
@@ -1505,42 +1525,20 @@ Public NotInheritable Class SpotTradeBotEngine
             Return Nothing
         End If
 
-        Dim observedAt = timestampUtc
-        If observedAt = DateTime.MinValue Then
-            observedAt = DateTime.UtcNow
-        ElseIf observedAt.Kind = DateTimeKind.Unspecified Then
-            observedAt = DateTime.SpecifyKind(observedAt, DateTimeKind.Utc)
-        End If
-
+        Dim observedAt = If(timestampUtc = DateTime.MinValue, DateTime.UtcNow, AsUtc(timestampUtc))
         Dim history As List(Of SpotBotPricePoint) = Nothing
-        Dim rsiHistory As List(Of SpotBotPricePoint) = Nothing
-        Dim bollingerHistory As List(Of SpotBotPricePoint) = Nothing
-        Dim valueZoneM2History As List(Of SpotBotPricePoint) = Nothing
-        Dim valueZoneM5History As List(Of SpotBotPricePoint) = Nothing
-        Dim gridRegimeM15History As List(Of SpotBotPricePoint) = Nothing
-        Dim gridMacroH1History As List(Of SpotBotPricePoint) = Nothing
-        Dim rsiPriceSnapshot As IReadOnlyList(Of SpotBotPricePoint) = Array.Empty(Of SpotBotPricePoint)()
-        Dim bollingerPriceSnapshot As IReadOnlyList(Of SpotBotPricePoint) = Array.Empty(Of SpotBotPricePoint)()
-        Dim wavePriceSnapshot As IReadOnlyList(Of SpotBotPricePoint) = Array.Empty(Of SpotBotPricePoint)()
-        Dim valueZoneM2PriceSnapshot As IReadOnlyList(Of SpotBotPricePoint) = Array.Empty(Of SpotBotPricePoint)()
-        Dim valueZoneM5PriceSnapshot As IReadOnlyList(Of SpotBotPricePoint) = Array.Empty(Of SpotBotPricePoint)()
-        Dim gridRegimeM15PriceSnapshot As IReadOnlyList(Of SpotBotPricePoint) = Array.Empty(Of SpotBotPricePoint)()
-        Dim gridMacroH1PriceSnapshot As IReadOnlyList(Of SpotBotPricePoint) = Array.Empty(Of SpotBotPricePoint)()
-        Dim bitcoinDailyPriceSnapshot As IReadOnlyList(Of SpotBotPricePoint) = Array.Empty(Of SpotBotPricePoint)()
-        Dim rsiClosedCandle As SpotBotPricePoint = Nothing
-        Dim bollingerClosedCandle As SpotBotPricePoint = Nothing
-        Dim waveClosedCandle As SpotBotPricePoint = Nothing
-        Dim closedCandle As SpotBotPricePoint = Nothing
+        Dim rsiPriceSnapshot As IReadOnlyList(Of SpotBotPricePoint)
+        Dim bollingerPriceSnapshot As IReadOnlyList(Of SpotBotPricePoint)
+        Dim wavePriceSnapshot As IReadOnlyList(Of SpotBotPricePoint)
+        Dim valueZoneM2PriceSnapshot As IReadOnlyList(Of SpotBotPricePoint)
+        Dim valueZoneM5PriceSnapshot As IReadOnlyList(Of SpotBotPricePoint)
+        Dim gridRegimeM15PriceSnapshot As IReadOnlyList(Of SpotBotPricePoint)
+        Dim gridMacroH1PriceSnapshot As IReadOnlyList(Of SpotBotPricePoint)
+        Dim bitcoinDailyPriceSnapshot As IReadOnlyList(Of SpotBotPricePoint)
         Dim candleClosed As Boolean
-        Dim bollingerCandleClosed As Boolean
         Dim waveCandleClosed As Boolean
         Dim valueZoneM1CandleClosed As Boolean
-        Dim valueZoneM2CandleClosed As Boolean
-        Dim valueZoneM5CandleClosed As Boolean
-        Dim gridRegimeM15CandleClosed As Boolean
-        Dim gridMacroH1CandleClosed As Boolean
-        Dim valueZoneM2ClosedCandle As SpotBotPricePoint = Nothing
-        Dim valueZoneM5ClosedCandle As SpotBotPricePoint = Nothing
+        Dim candleGap As Boolean
         Dim enabledStrategies As List(Of SpotBotStrategyKind)
         Dim configurationSnapshot As SpotBotConfiguration
         Dim activeRunId As Long
@@ -1568,113 +1566,19 @@ Public NotInheritable Class SpotTradeBotEngine
             End If
 
             enabledStrategies = _configuration.EnabledStrategies.ToList()
-            Dim gridPositionForStops As SimulationPosition = Nothing
-            Dim hasGridPositionForStops = _simulationPositions.TryGetValue(normalizedSymbol, gridPositionForStops) AndAlso
-                                          gridPositionForStops IsNot Nothing AndAlso
-                                          gridPositionForStops.GridManaged
-            If enabledStrategies.Contains(SpotBotStrategyKind.Rsi) OrElse
-               enabledStrategies.Contains(SpotBotStrategyKind.ValueZonePullback) OrElse
-               enabledStrategies.Contains(SpotBotStrategyKind.GridAdaptive) OrElse
-               hasGridPositionForStops Then
-                rsiHistory = GetOrCreateRsiCandleHistory(normalizedSymbol)
-                valueZoneM1CandleClosed = UpdateRsiCandle(
-                    normalizedSymbol,
-                    observedAt,
-                    price,
-                    rsiHistory,
-                    rsiClosedCandle,
-                    candleVolume)
-                candleClosed = valueZoneM1CandleClosed
-                rsiPriceSnapshot = rsiHistory.ToArray()
-            End If
-
-            If enabledStrategies.Contains(SpotBotStrategyKind.BollingerMeanReversion) OrElse
-               enabledStrategies.Contains(SpotBotStrategyKind.BaseOriginalProtected) OrElse
-               enabledStrategies.Contains(SpotBotStrategyKind.BnfContrarian) Then
-                bollingerHistory = GetOrCreateBollingerCandleHistory(normalizedSymbol)
-                bollingerCandleClosed = UpdateBollingerCandle(
-                    normalizedSymbol,
-                    observedAt,
-                    price,
-                    bollingerHistory,
-                    bollingerClosedCandle,
-                    candleVolume)
-                bollingerPriceSnapshot = bollingerHistory.ToArray()
-                candleClosed = candleClosed OrElse bollingerCandleClosed
-            End If
-
-            If enabledStrategies.Contains(SpotBotStrategyKind.WavePullback) OrElse
-               enabledStrategies.Contains(SpotBotStrategyKind.BreakoutRetest) Then
-                Dim waveHistory = GetOrCreateWaveCandleHistory(normalizedSymbol)
-                waveCandleClosed = UpdateWaveCandle(
-                    normalizedSymbol,
-                    observedAt,
-                    price,
-                    waveHistory,
-                    waveClosedCandle,
-                    _configuration.BollingerCandleMinutes,
-                    candleVolume)
-                wavePriceSnapshot = waveHistory.ToArray()
-                candleClosed = candleClosed OrElse waveCandleClosed
-            End If
-
-            If enabledStrategies.Contains(SpotBotStrategyKind.ValueZonePullback) OrElse
-               enabledStrategies.Contains(SpotBotStrategyKind.GridAdaptive) OrElse
-               hasGridPositionForStops Then
-                valueZoneM2History = GetOrCreateValueZoneCandleHistory(normalizedSymbol, 2)
-                valueZoneM5History = GetOrCreateValueZoneCandleHistory(normalizedSymbol, 5)
-                valueZoneM2CandleClosed = UpdateValueZoneCandle(
-                    normalizedSymbol,
-                    observedAt,
-                    price,
-                    valueZoneM2History,
-                    valueZoneM2ClosedCandle,
-                    2,
-                    candleVolume)
-                valueZoneM5CandleClosed = UpdateValueZoneCandle(
-                    normalizedSymbol,
-                    observedAt,
-                    price,
-                    valueZoneM5History,
-                    valueZoneM5ClosedCandle,
-                    5,
-                    candleVolume)
-                valueZoneM2PriceSnapshot = valueZoneM2History.ToArray()
-                valueZoneM5PriceSnapshot = valueZoneM5History.ToArray()
-                candleClosed = candleClosed OrElse valueZoneM2CandleClosed OrElse valueZoneM5CandleClosed
-            End If
-
-            If enabledStrategies.Contains(SpotBotStrategyKind.GridAdaptive) OrElse hasGridPositionForStops Then
-                gridRegimeM15History = GetOrCreateGridTimeframeCandleHistory(normalizedSymbol, 15)
-                Dim gridRegimeClosedCandle As SpotBotPricePoint = Nothing
-                gridRegimeM15CandleClosed = UpdateGridTimeframeCandle(
-                    normalizedSymbol,
-                    observedAt,
-                    price,
-                    gridRegimeM15History,
-                    gridRegimeClosedCandle,
-                    15,
-                    candleVolume)
-                gridRegimeM15PriceSnapshot = gridRegimeM15History.ToArray()
-                candleClosed = candleClosed OrElse gridRegimeM15CandleClosed
-
-                If _configuration.GridV2MacroFilterEnabled Then
-                    gridMacroH1History = GetOrCreateGridTimeframeCandleHistory(normalizedSymbol, 60)
-                    Dim gridMacroClosedCandle As SpotBotPricePoint = Nothing
-                    gridMacroH1CandleClosed = UpdateGridTimeframeCandle(
-                        normalizedSymbol,
-                        observedAt,
-                        price,
-                        gridMacroH1History,
-                        gridMacroClosedCandle,
-                        60,
-                        candleVolume)
-                    gridMacroH1PriceSnapshot = gridMacroH1History.ToArray()
-                    candleClosed = candleClosed OrElse gridMacroH1CandleClosed
-                End If
-            End If
-
-            closedCandle = If(rsiClosedCandle, If(bollingerClosedCandle, waveClosedCandle))
+            rsiPriceSnapshot = ClosedHistoryLocked(normalizedSymbol, 1, observedAt)
+            Dim slowInterval = If(_configuration.BollingerCandleMinutes = 240, 240, 1440)
+            bollingerPriceSnapshot = ClosedHistoryLocked(normalizedSymbol, slowInterval, observedAt)
+            wavePriceSnapshot = bollingerPriceSnapshot
+            valueZoneM2PriceSnapshot = ClosedHistoryLocked(normalizedSymbol, 2, observedAt)
+            valueZoneM5PriceSnapshot = ClosedHistoryLocked(normalizedSymbol, 5, observedAt)
+            gridRegimeM15PriceSnapshot = ClosedHistoryLocked(normalizedSymbol, 15, observedAt)
+            gridMacroH1PriceSnapshot = ClosedHistoryLocked(normalizedSymbol, 60, observedAt)
+            valueZoneM1CandleClosed = ConsumeClosedCandleLocked(normalizedSymbol, 1, rsiPriceSnapshot)
+            waveCandleClosed = ConsumeClosedCandleLocked(normalizedSymbol, slowInterval, wavePriceSnapshot)
+            candleClosed = valueZoneM1CandleClosed OrElse waveCandleClosed
+            candleGap = RequiredEntryIntervals(_configuration).Any(Function(interval) HasMissingCandleLocked(normalizedSymbol, interval, observedAt))
+            If candleGap Then _backtestPendingEntries.Remove(normalizedSymbol)
 
             configurationSnapshot = CopyConfiguration(_configuration)
             bitcoinDailyPriceSnapshot = _bitcoinDailyCandleHistory.ToArray()
@@ -1694,14 +1598,8 @@ Public NotInheritable Class SpotTradeBotEngine
 
         Dim priceSnapshot As IReadOnlyList(Of SpotBotPricePoint) = history.ToArray()
         Dim gridEvaluation = rsiPriceSnapshot.ToList()
-        If gridEvaluation.Count > 0 Then
-            ' O Grid V2 calcula a entrada em candles de 1 minuto. A rejeição
-            ' é confirmada separadamente no 5m e o regime estrutural fica no
-            ' 15m; o ponto atual serve somente para testar o toque intrabar.
-            gridEvaluation.Add(New SpotBotPricePoint(observedAt, price, volume:=quoteVolume24h))
-        Else
-            gridEvaluation = priceSnapshot.ToList()
-        End If
+        ' O Grid V2 usa candles de 1m e o preço atual para testar o toque intrabar.
+        gridEvaluation.Add(New SpotBotPricePoint(observedAt, price))
         Dim gridPriceSnapshot As IReadOnlyList(Of SpotBotPricePoint) = gridEvaluation
         Dim strategySignals As New List(Of SpotBotStrategySignal)()
 
@@ -1846,6 +1744,13 @@ Public NotInheritable Class SpotTradeBotEngine
                     riskBrakeCandidate,
                     configurationSnapshot)
             End SyncLock
+        End If
+
+        If candleGap AndAlso signal IsNot Nothing AndAlso signal.Direction = SpotBotSignalDirection.Buy Then
+            SyncLock _sync
+                RecordGridDiagnosticLocked(normalizedSymbol, observedAt, "Lacuna em candles")
+            End SyncLock
+            signal = Nothing
         End If
 
         If signal IsNot Nothing AndAlso signal.Direction <> SpotBotSignalDirection.Hold Then
@@ -2013,11 +1918,9 @@ Public NotInheritable Class SpotTradeBotEngine
             buyFilled,
             rsiPriceSnapshot,
             gridRegimeM15PriceSnapshot,
-            candleVolume,
             executionSnapshot)
         SyncLock _sync
             _activeExecutionSnapshot = Nothing
-            _activeCandleVolume = 0D
         End SyncLock
         SyncLock _sync
             _lastCompletedTrades.Clear()
@@ -2027,18 +1930,6 @@ Public NotInheritable Class SpotTradeBotEngine
 
         If activeRunId > 0 Then
             Try
-                If candleClosed AndAlso closedCandle IsNot Nothing Then
-                    SpotTradeBotRepository.SaveCandle(
-                        activeRunId,
-                        normalizedSymbol,
-                        closedCandle.TimestampUtc,
-                        closedCandle.Price,
-                        closedCandle.Open,
-                        closedCandle.High,
-                        closedCandle.Low,
-                        closedCandle.Volume)
-                End If
-
                 For Each completedTrade In completedTrades
                     If completedTrade IsNot Nothing Then
                         SpotTradeBotRepository.SaveTrade(activeRunId, completedTrade)
@@ -2168,14 +2059,12 @@ Public NotInheritable Class SpotTradeBotEngine
         ByRef buyFilled As Boolean,
         gridClosedCandles As IReadOnlyList(Of SpotBotPricePoint),
         gridTrendCandles As IReadOnlyList(Of SpotBotPricePoint),
-        Optional candleVolume As Decimal = 0D,
         Optional executionSnapshot As SpotBotExecutionSnapshot = Nothing) As SpotBotSimulationSnapshot
 
         SyncLock _sync
             automaticExit = False
             stopAdjusted = False
             _activeExecutionSnapshot = executionSnapshot
-            _activeCandleVolume = Math.Max(0D, candleVolume)
             If completedTrades Is Nothing Then completedTrades = New List(Of SpotBotSimulationTrade)()
             Dim position As SimulationPosition = Nothing
             If _simulationPositions.TryGetValue(symbol, position) Then
@@ -2576,17 +2465,14 @@ Public NotInheritable Class SpotTradeBotEngine
         requestedNotional As Decimal,
         executionPrice As Decimal,
         configuration As SpotBotConfiguration,
-        closedCandles As IReadOnlyList(Of SpotBotPricePoint),
-        currentCandleVolume As Decimal) As Decimal
+        closedCandles As IReadOnlyList(Of SpotBotPricePoint)) As Decimal
 
         If requestedNotional <= 0D OrElse executionPrice <= 0D OrElse configuration Is Nothing Then Return 0D
         Dim participationPercent = Math.Min(100D, Math.Max(0D, configuration.SimulationVolumeParticipationPercent))
         If participationPercent >= 100D Then Return requestedNotional
 
-        Dim baseVolume = Math.Max(0D, currentCandleVolume)
-        If baseVolume <= 0D AndAlso closedCandles IsNot Nothing AndAlso closedCandles.Count > 0 Then
-            baseVolume = Math.Max(0D, closedCandles(closedCandles.Count - 1).Volume)
-        End If
+        Dim baseVolume = If(closedCandles IsNot Nothing AndAlso closedCandles.Count > 0,
+                            closedCandles(closedCandles.Count - 1).Volume, 0D)
 
         ' Sem volume base não há como estimar capacidade de preenchimento; a
         ' simulação conserva a ordem em vez de inventar um limite.
@@ -2785,8 +2671,7 @@ Public NotInheritable Class SpotTradeBotEngine
             requestedNotional,
             executionPrice,
             configuration,
-            closedCandles,
-            _activeCandleVolume)
+            closedCandles)
         If limited <= 0D Then Return 0D
 
         Dim snapshot = _activeExecutionSnapshot
@@ -3670,21 +3555,18 @@ Public NotInheritable Class SpotTradeBotEngine
         Dim symbols = _simulationPositions.Keys.ToList()
         Dim closedCount = 0
         Dim observedBook = _activeExecutionSnapshot
-        Dim observedVolume = _activeCandleVolume
         Try
             For Each symbol In symbols
                 Dim position As SimulationPosition = Nothing
                 If Not _simulationPositions.TryGetValue(symbol, position) OrElse position Is Nothing OrElse position.LastPrice <= 0D Then Continue For
                 Dim isObservedSymbol = String.Equals(symbol, observedSymbol, StringComparison.OrdinalIgnoreCase)
                 _activeExecutionSnapshot = If(isObservedSymbol, observedBook, Nothing)
-                _activeCandleVolume = If(isObservedSymbol, observedVolume, 0D)
                 If CloseSimulationPosition(symbol, position.LastPrice, timestampUtc, position, configuration, "FREIO", completedTrades, bypassLatency:=True) Then
                     closedCount += 1
                 End If
             Next
         Finally
             _activeExecutionSnapshot = observedBook
-            _activeCandleVolume = observedVolume
         End Try
 
         _simulationLastAction = If(
@@ -4538,15 +4420,12 @@ Public NotInheritable Class SpotTradeBotEngine
             ThenBy(Function(item) item.IntervalMinutes).
             ToList()
 
-        Dim seen As New HashSet(Of String)(StringComparer.OrdinalIgnoreCase)
-        For Each candle In normalizedCandles
-            Dim key = $"{candle.Symbol}|{candle.IntervalMinutes}|{candle.TimestampUtc.Ticks}"
-            If Not seen.Add(key) Then
-                Throw New ArgumentException(
-                    $"Candle duplicado no backtest: {candle.Symbol} {candle.TimestampUtc:O} ({candle.IntervalMinutes}m).",
-                    NameOf(candles))
-            End If
-        Next
+        normalizedCandles = normalizedCandles.
+            DistinctBy(Function(candle) (candle.Symbol, candle.IntervalMinutes, candle.TimestampUtc)).ToList()
+        Dim sourceIntervals = normalizedCandles.GroupBy(Function(candle) candle.Symbol).
+            ToDictionary(Function(group) group.Key, Function(group) group.Select(Function(candle) candle.IntervalMinutes).ToHashSet())
+        Dim derivations = sourceIntervals.ToDictionary(Function(item) item.Key,
+            Function(item) BuildReplayCandleDerivations(item.Key, item.Value))
 
         If runOptions.ResetBeforeRun Then
             If IsRunning Then [Stop]()
@@ -4588,6 +4467,10 @@ Public NotInheritable Class SpotTradeBotEngine
             .MinimumFillPercent = _configuration.SimulationMinimumFillPercent,
             .GapCount = gapCount}
         result.ValidationWarnings.AddRange(validationWarnings)
+        result.ValidationWarnings.Add("O OHLCV gera um caminho intrabar sintético. A ordem exata das cotações exige eventos gravados.")
+        If runOptions.ReadQuoteVolume24h Is Nothing Then
+            result.ValidationWarnings.Add("O volume de 24 horas do ticker não está disponível nesse replay.")
+        End If
 
         Try
             Dim candlesWithBook As New HashSet(Of SpotBotBacktestCandle)()
@@ -4606,7 +4489,13 @@ Public NotInheritable Class SpotTradeBotEngine
                     Dim item = trades.Dequeue()
                     ProcessRecordedGridTick(item.Candle, item.Tick, runOptions, result, candlesWithBook)
                 End While
-                If Not closeOnly OrElse replay.IsClose Then
+                If replay.IsClose Then
+                    ProcessClosedCandle(candle.Symbol, candle.IntervalMinutes, candle.TimestampUtc, candle.Open, candle.High,
+                                        candle.Low, candle.Close, candle.Volume, point.TimestampUtc,
+                                        derivations(candle.Symbol).GetValueOrDefault(candle.IntervalMinutes, Array.Empty(Of Integer)()))
+                End If
+                Dim drivesQuotes = candle.IntervalMinutes = sourceIntervals(candle.Symbol).Min()
+                If drivesQuotes AndAlso (Not closeOnly OrElse replay.IsClose) Then
                     Dim capturedBook = If(runOptions.UseExecutionBook,
                                           runOptions.ExecutionBookReplay?.FindSnapshot(candle.Symbol, point.TimestampUtc), Nothing)
                     Dim book = CreateExecutionSnapshot(candle, capturedBook)
@@ -4615,14 +4504,13 @@ Public NotInheritable Class SpotTradeBotEngine
                         candle.Symbol,
                         point.Price,
                         point.TimestampUtc,
-                        quoteVolume24h:=candle.Volume / If(closeOnly, 1, replay.PathCount),
-                        candleVolume:=If(replay.IsClose, candle.Volume, 0D),
+                        quoteVolume24h:=If(runOptions.ReadQuoteVolume24h?.Invoke(candle.Symbol, point.TimestampUtc), 0D),
                         executionSnapshot:=book)
                     result.PricePointsProcessed += 1
                     result.Trades.AddRange(GetLastCompletedTrades())
 
                 End If
-                If _useRecordedGridStops AndAlso Not scheduled.Contains(candle) AndAlso Not replay.IsClose Then
+                If drivesQuotes AndAlso _useRecordedGridStops AndAlso Not scheduled.Contains(candle) AndAlso Not replay.IsClose Then
                     Dim position As SimulationPosition = Nothing
                     If _simulationPositions.TryGetValue(candle.Symbol, position) AndAlso position.GridManaged Then
                         scheduled.Add(candle)
@@ -4636,16 +4524,6 @@ Public NotInheritable Class SpotTradeBotEngine
                 If Not replay.IsClose Then Continue For
                 scheduled.Remove(candle)
                 If candlesWithBook.Remove(candle) Then result.ExecutionBookCandles += 1
-                If IsBitcoinSymbol(candle.Symbol) Then
-                    If candle.IntervalMinutes = 1 Then
-                        ProcessBitcoinCandle("1m", candle.TimestampUtc, candle.Open, candle.High,
-                                             candle.Low, candle.Close, candle.Volume, True, point.TimestampUtc)
-                    ElseIf candle.IntervalMinutes >= 1440 Then
-                        ProcessBitcoinCandle("1d", candle.TimestampUtc, candle.Open, candle.High,
-                                             candle.Low, candle.Close, candle.Volume, True, point.TimestampUtc)
-                        TryAutoResumeAfterBitcoinRecovery(point.TimestampUtc)
-                    End If
-                End If
                 result.CandlesProcessed += 1
             Next
 
@@ -4686,9 +4564,8 @@ Public NotInheritable Class SpotTradeBotEngine
         result.AggregateStopTicks += 1
         SyncLock _sync
             _activeExecutionSnapshot = execution
-            _activeCandleVolume = tick.Volume
             Try
-                Dim history = GetOrCreateRsiCandleHistory(candle.Symbol)
+                Dim history = ClosedHistoryLocked(candle.Symbol, 1, tick.TimestampUtc)
                 position.LastPrice = tick.Price
                 position.HighestPrice = Math.Max(position.HighestPrice, tick.Price)
                 Dim pending As PendingBacktestExit = Nothing
@@ -4702,7 +4579,6 @@ Public NotInheritable Class SpotTradeBotEngine
                 End If
             Finally
                 _activeExecutionSnapshot = Nothing
-                _activeCandleVolume = 0D
             End Try
         End SyncLock
         result.Trades.AddRange(completed)
@@ -4712,6 +4588,18 @@ Public NotInheritable Class SpotTradeBotEngine
             Next
         End If
     End Sub
+
+    Private Function BuildReplayCandleDerivations(symbol As String, available As HashSet(Of Integer)) As Dictionary(Of Integer, Integer())
+        Dim targets = RequiredEntryIntervals(_configuration)
+        If NeedsTwoMinuteCandles(_configuration) Then targets.Add(2)
+        If IsBitcoinSymbol(symbol) Then targets.Add(1440)
+        Dim result As New Dictionary(Of Integer, Integer())()
+        For Each source In available
+            result(source) = targets.Distinct().Where(Function(target) Not available.Contains(target) AndAlso target > source AndAlso
+                target Mod source = 0 AndAlso source = available.Where(Function(interval) interval < target AndAlso target Mod interval = 0).Max()).ToArray()
+        Next
+        Return result
+    End Function
 
     Private Shared Iterator Function EnumerateBacktestPricePoints(
         candles As IReadOnlyList(Of SpotBotBacktestCandle),
@@ -4745,7 +4633,7 @@ Public NotInheritable Class SpotTradeBotEngine
         Dim intervalTicks = TimeSpan.FromMinutes(Math.Max(1, candle.IntervalMinutes)).Ticks
         Dim firstOffset = Math.Max(1L, intervalTicks \ 4L)
         Dim secondOffset = Math.Max(firstOffset + 1L, intervalTicks \ 2L)
-        Dim closeOffset = Math.Max(secondOffset + 1L, intervalTicks - 1L)
+        Dim closeOffset = intervalTicks
         Dim openPoint = New BacktestPricePoint(candle.TimestampUtc, candle.Open)
         Dim firstPoint = New BacktestPricePoint(candle.TimestampUtc.AddTicks(firstOffset), candle.Low)
         Dim secondPoint = New BacktestPricePoint(candle.TimestampUtc.AddTicks(secondOffset), candle.High)
@@ -4792,357 +4680,6 @@ Public NotInheritable Class SpotTradeBotEngine
         Return normalized = "BTC" OrElse normalized.StartsWith("BTCUSDT", StringComparison.OrdinalIgnoreCase)
     End Function
 
-    Private Function GetOrCreateRsiCandleHistory(symbol As String) As List(Of SpotBotPricePoint)
-        Dim history As List(Of SpotBotPricePoint) = Nothing
-        If Not _rsiCandleHistory.TryGetValue(symbol, history) Then
-            history = New List(Of SpotBotPricePoint)()
-            _rsiCandleHistory(symbol) = history
-        End If
-
-        Return history
-    End Function
-
-    Private Function GetOrCreateBollingerCandleHistory(symbol As String) As List(Of SpotBotPricePoint)
-        Dim history As List(Of SpotBotPricePoint) = Nothing
-        If Not _bollingerCandleHistory.TryGetValue(symbol, history) Then
-            history = New List(Of SpotBotPricePoint)()
-            _bollingerCandleHistory(symbol) = history
-        End If
-
-        Return history
-    End Function
-
-    Private Function GetOrCreateWaveCandleHistory(symbol As String) As List(Of SpotBotPricePoint)
-        Dim history As List(Of SpotBotPricePoint) = Nothing
-        If Not _waveCandleHistory.TryGetValue(symbol, history) Then
-            history = New List(Of SpotBotPricePoint)()
-            _waveCandleHistory(symbol) = history
-        End If
-
-        Return history
-    End Function
-
-    Private Function GetOrCreateValueZoneCandleHistory(symbol As String, intervalMinutes As Integer) As List(Of SpotBotPricePoint)
-        Dim history As List(Of SpotBotPricePoint) = Nothing
-        Dim target = If(intervalMinutes = 2, _valueZoneM2CandleHistory, _valueZoneM5CandleHistory)
-        If Not target.TryGetValue(symbol, history) Then
-            history = New List(Of SpotBotPricePoint)()
-            target(symbol) = history
-        End If
-
-        Return history
-    End Function
-
-    Private Function GetOrCreateGridTimeframeCandleHistory(symbol As String, intervalMinutes As Integer) As List(Of SpotBotPricePoint)
-        Dim history As List(Of SpotBotPricePoint) = Nothing
-        Dim target = If(intervalMinutes = 15, _gridRegimeM15CandleHistory, _gridMacroH1CandleHistory)
-        If Not target.TryGetValue(symbol, history) Then
-            history = New List(Of SpotBotPricePoint)()
-            target(symbol) = history
-        End If
-        Return history
-    End Function
-
-    Private Function UpdateGridTimeframeCandle(
-        symbol As String,
-        timestampUtc As DateTime,
-        price As Decimal,
-        history As List(Of SpotBotPricePoint),
-        ByRef closedCandle As SpotBotPricePoint,
-        intervalMinutes As Integer,
-        Optional volume As Decimal = 0D) As Boolean
-
-        Dim candleStart = TruncateToFixedInterval(timestampUtc, intervalMinutes)
-        Dim currentCandle As CandleState = Nothing
-        Dim currentTarget = If(intervalMinutes = 15, _gridRegimeM15CurrentCandles, _gridMacroH1CurrentCandles)
-
-        If Not currentTarget.TryGetValue(symbol, currentCandle) Then
-            currentTarget(symbol) = New CandleState With {
-                .StartUtc = candleStart,
-                .Open = price,
-                .High = price,
-                .Low = price,
-                .Close = price,
-                .Volume = Math.Max(0D, volume)}
-            Return False
-        End If
-
-        If candleStart < currentCandle.StartUtc Then Return False
-
-        If candleStart = currentCandle.StartUtc Then
-            currentCandle.High = Math.Max(currentCandle.High, price)
-            currentCandle.Low = Math.Min(currentCandle.Low, price)
-            currentCandle.Close = price
-            currentCandle.Volume += Math.Max(0D, volume)
-            Return False
-        End If
-
-        closedCandle = New SpotBotPricePoint(
-            currentCandle.StartUtc,
-            currentCandle.Close,
-            currentCandle.Open,
-            currentCandle.High,
-            currentCandle.Low,
-            currentCandle.Volume)
-        history.Add(closedCandle)
-        Dim maximumCandles = Math.Max(60, _configuration.MaximumPriceHistory)
-        If history.Count > maximumCandles Then
-            history.RemoveRange(0, history.Count - maximumCandles)
-        End If
-
-        currentTarget(symbol) = New CandleState With {
-            .StartUtc = candleStart,
-            .Open = price,
-            .High = price,
-            .Low = price,
-            .Close = price,
-            .Volume = Math.Max(0D, volume)}
-        Return True
-    End Function
-
-    Private Function UpdateValueZoneCandle(
-        symbol As String,
-        timestampUtc As DateTime,
-        price As Decimal,
-        history As List(Of SpotBotPricePoint),
-        ByRef closedCandle As SpotBotPricePoint,
-        intervalMinutes As Integer,
-        Optional volume As Decimal = 0D) As Boolean
-
-        Dim candleStart = TruncateToFixedInterval(timestampUtc, intervalMinutes)
-        Dim currentCandle As CandleState = Nothing
-        Dim currentTarget = If(intervalMinutes = 2, _valueZoneM2CurrentCandles, _valueZoneM5CurrentCandles)
-
-        If Not currentTarget.TryGetValue(symbol, currentCandle) Then
-            currentTarget(symbol) = New CandleState With {
-                .StartUtc = candleStart,
-                .Open = price,
-                .High = price,
-                .Low = price,
-                .Close = price,
-                .Volume = Math.Max(0D, volume)}
-            Return False
-        End If
-
-        If candleStart < currentCandle.StartUtc Then Return False
-
-        If candleStart = currentCandle.StartUtc Then
-            currentCandle.High = Math.Max(currentCandle.High, price)
-            currentCandle.Low = Math.Min(currentCandle.Low, price)
-            currentCandle.Close = price
-            currentCandle.Volume += Math.Max(0D, volume)
-            Return False
-        End If
-
-        closedCandle = New SpotBotPricePoint(
-            currentCandle.StartUtc,
-            currentCandle.Close,
-            currentCandle.Open,
-            currentCandle.High,
-            currentCandle.Low,
-            currentCandle.Volume)
-        history.Add(closedCandle)
-        Dim maximumCandles = Math.Max(60, _configuration.MaximumPriceHistory)
-        If history.Count > maximumCandles Then
-            history.RemoveRange(0, history.Count - maximumCandles)
-        End If
-
-        currentTarget(symbol) = New CandleState With {
-            .StartUtc = candleStart,
-            .Open = price,
-            .High = price,
-            .Low = price,
-            .Close = price,
-            .Volume = Math.Max(0D, volume)}
-        Return True
-    End Function
-
-    Private Function UpdateRsiCandle(
-        symbol As String,
-        timestampUtc As DateTime,
-        price As Decimal,
-        history As List(Of SpotBotPricePoint),
-        ByRef closedCandle As SpotBotPricePoint,
-        Optional volume As Decimal = 0D) As Boolean
-
-        Dim candleStart = TruncateToMinute(timestampUtc)
-        Dim currentCandle As RsiCandleState = Nothing
-
-        If Not _rsiCurrentCandles.TryGetValue(symbol, currentCandle) Then
-            currentCandle = New RsiCandleState With {
-                .StartUtc = candleStart,
-                .Open = price,
-                .High = price,
-                .Low = price,
-                .Close = price,
-                .Volume = Math.Max(0D, volume)
-            }
-            _rsiCurrentCandles(symbol) = currentCandle
-            Return False
-        End If
-
-        If candleStart < currentCandle.StartUtc Then
-            Return False
-        End If
-
-        If candleStart = currentCandle.StartUtc Then
-            currentCandle.High = Math.Max(currentCandle.High, price)
-            currentCandle.Low = Math.Min(currentCandle.Low, price)
-            currentCandle.Close = price
-            currentCandle.Volume += Math.Max(0D, volume)
-            Return False
-        End If
-
-        closedCandle = New SpotBotPricePoint(
-            currentCandle.StartUtc,
-            currentCandle.Close,
-            currentCandle.Open,
-            currentCandle.High,
-            currentCandle.Low,
-            currentCandle.Volume)
-        history.Add(closedCandle)
-        Dim maximumCandles = Math.Max(30, _configuration.MaximumPriceHistory)
-        If history.Count > maximumCandles Then
-            history.RemoveRange(0, history.Count - maximumCandles)
-        End If
-
-        _rsiCurrentCandles(symbol) = New RsiCandleState With {
-            .StartUtc = candleStart,
-            .Open = price,
-            .High = price,
-            .Low = price,
-            .Close = price,
-            .Volume = Math.Max(0D, volume)
-        }
-        Return True
-    End Function
-
-    Private Function UpdateBollingerCandle(
-        symbol As String,
-        timestampUtc As DateTime,
-        price As Decimal,
-        history As List(Of SpotBotPricePoint),
-        ByRef closedCandle As SpotBotPricePoint,
-        Optional volume As Decimal = 0D) As Boolean
-
-        Dim candleStart = TruncateToBollingerInterval(timestampUtc, _configuration.BollingerCandleMinutes)
-        Dim currentCandle As CandleState = Nothing
-
-        If Not _bollingerCurrentCandles.TryGetValue(symbol, currentCandle) Then
-            _bollingerCurrentCandles(symbol) = New CandleState With {
-                .StartUtc = candleStart,
-                .Open = price,
-                .High = price,
-                .Low = price,
-                .Close = price,
-                .Volume = Math.Max(0D, volume)
-            }
-            Return False
-        End If
-
-        If candleStart < currentCandle.StartUtc Then Return False
-
-        If candleStart = currentCandle.StartUtc Then
-            currentCandle.High = Math.Max(currentCandle.High, price)
-            currentCandle.Low = Math.Min(currentCandle.Low, price)
-            currentCandle.Close = price
-            currentCandle.Volume += Math.Max(0D, volume)
-            Return False
-        End If
-
-        closedCandle = New SpotBotPricePoint(
-            currentCandle.StartUtc,
-            currentCandle.Close,
-            currentCandle.Open,
-            currentCandle.High,
-            currentCandle.Low,
-            currentCandle.Volume)
-        history.Add(closedCandle)
-
-        Dim maximumCandles = Math.Max(30, _configuration.MaximumPriceHistory)
-        If history.Count > maximumCandles Then
-            history.RemoveRange(0, history.Count - maximumCandles)
-        End If
-
-        _bollingerCurrentCandles(symbol) = New CandleState With {
-            .StartUtc = candleStart,
-            .Open = price,
-            .High = price,
-            .Low = price,
-            .Close = price,
-            .Volume = Math.Max(0D, volume)
-        }
-        Return True
-    End Function
-
-    Private Function UpdateWaveCandle(
-        symbol As String,
-        timestampUtc As DateTime,
-        price As Decimal,
-        history As List(Of SpotBotPricePoint),
-        ByRef closedCandle As SpotBotPricePoint,
-        candleMinutes As Integer,
-        Optional volume As Decimal = 0D) As Boolean
-
-        Dim candleStart = TruncateToBollingerInterval(timestampUtc, candleMinutes)
-        Dim currentCandle As CandleState = Nothing
-
-        If Not _waveCurrentCandles.TryGetValue(symbol, currentCandle) Then
-            _waveCurrentCandles(symbol) = New CandleState With {
-                .StartUtc = candleStart,
-                .Open = price,
-                .High = price,
-                .Low = price,
-                .Close = price,
-                .Volume = Math.Max(0D, volume)}
-            Return False
-        End If
-
-        If candleStart < currentCandle.StartUtc Then Return False
-
-        If candleStart = currentCandle.StartUtc Then
-            currentCandle.High = Math.Max(currentCandle.High, price)
-            currentCandle.Low = Math.Min(currentCandle.Low, price)
-            currentCandle.Close = price
-            currentCandle.Volume += Math.Max(0D, volume)
-            Return False
-        End If
-
-        closedCandle = New SpotBotPricePoint(
-            currentCandle.StartUtc,
-            currentCandle.Close,
-            currentCandle.Open,
-            currentCandle.High,
-            currentCandle.Low,
-            currentCandle.Volume)
-        history.Add(closedCandle)
-
-        Dim maximumCandles = Math.Max(60, _configuration.MaximumPriceHistory)
-        If history.Count > maximumCandles Then
-            history.RemoveRange(0, history.Count - maximumCandles)
-        End If
-
-        _waveCurrentCandles(symbol) = New CandleState With {
-            .StartUtc = candleStart,
-            .Open = price,
-            .High = price,
-            .Low = price,
-            .Close = price,
-            .Volume = Math.Max(0D, volume)}
-        Return True
-    End Function
-
-    Private Shared Function TruncateToMinute(timestampUtc As DateTime) As DateTime
-        Return New DateTime(
-            timestampUtc.Year,
-            timestampUtc.Month,
-            timestampUtc.Day,
-            timestampUtc.Hour,
-            timestampUtc.Minute,
-            0,
-            DateTimeKind.Utc)
-    End Function
-
     Private Shared Function TruncateToFixedInterval(timestampUtc As DateTime, intervalMinutes As Integer) As DateTime
         Dim interval = Math.Max(1, intervalMinutes)
         Dim dayStart = New DateTime(
@@ -5153,24 +4690,6 @@ Public NotInheritable Class SpotTradeBotEngine
             0,
             0,
             DateTimeKind.Utc)
-        Dim minutesSinceMidnight = timestampUtc.Hour * 60 + timestampUtc.Minute
-        Dim bucketMinutes = (minutesSinceMidnight \ interval) * interval
-        Return dayStart.AddMinutes(bucketMinutes)
-    End Function
-
-    Private Shared Function TruncateToBollingerInterval(timestampUtc As DateTime, intervalMinutes As Integer) As DateTime
-        Dim interval = If(intervalMinutes = 240, 240, 1440)
-        Dim dayStart = New DateTime(
-            timestampUtc.Year,
-            timestampUtc.Month,
-            timestampUtc.Day,
-            0,
-            0,
-            0,
-            DateTimeKind.Utc)
-
-        If interval >= 1440 Then Return dayStart
-
         Dim minutesSinceMidnight = timestampUtc.Hour * 60 + timestampUtc.Minute
         Dim bucketMinutes = (minutesSinceMidnight \ interval) * interval
         Return dayStart.AddMinutes(bucketMinutes)
@@ -5589,7 +5108,11 @@ Public NotInheritable Class SpotTradeBotEngine
     End Function
 
     Private Shared Function NormalizeSymbol(symbol As String) As String
-        Return If(symbol, String.Empty).Trim().ToUpperInvariant()
+        Dim normalized = If(symbol, String.Empty).Trim().ToUpperInvariant()
+        If normalized.Length > 4 AndAlso normalized.EndsWith("USDT", StringComparison.Ordinal) Then
+            Return normalized.Substring(0, normalized.Length - 4).TrimEnd("_"c, "/"c, "-"c)
+        End If
+        Return normalized
     End Function
 
     Private Shared Function ResolveSignalStrategy(signal As SpotBotSignal) As String
@@ -5667,36 +5190,9 @@ Public NotInheritable Class SpotTradeBotEngine
         Public Property EntryTimestampUtc As DateTime
     End Class
 
-    Private NotInheritable Class RsiCandleState
-        Public Property StartUtc As DateTime
-        Public Property Open As Decimal
-        Public Property High As Decimal
-        Public Property Low As Decimal
-        Public Property Close As Decimal
-        Public Property Volume As Decimal
-    End Class
-
-    Private NotInheritable Class CandleState
-        Public Property StartUtc As DateTime
-        Public Property Open As Decimal
-        Public Property High As Decimal
-        Public Property Low As Decimal
-        Public Property Close As Decimal
-        Public Property Volume As Decimal
-    End Class
-
     Private NotInheritable Class WarmupRequirement
         Public Property Interval As String = String.Empty
         Public Property Limit As Integer
-    End Class
-
-    Private NotInheritable Class CandleAggregation
-        Public Property StartUtc As DateTime
-        Public Property Open As Decimal
-        Public Property High As Decimal
-        Public Property Low As Decimal
-        Public Property Close As Decimal
-        Public Property Volume As Decimal
     End Class
 
     Private NotInheritable Class BacktestPricePoint

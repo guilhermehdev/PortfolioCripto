@@ -13,19 +13,20 @@ Public Class BinanceWebSocket
 
     Private ReadOnly _prices As New ConcurrentDictionary(Of String, Decimal)(StringComparer.OrdinalIgnoreCase)
     Private ReadOnly _executionSnapshots As New ConcurrentDictionary(Of String, SpotBotExecutionSnapshot)(StringComparer.OrdinalIgnoreCase)
-    Private _socket As ClientWebSocket
+    Private _sockets As ClientWebSocket() = Array.Empty(Of ClientWebSocket)()
+    Private ReadOnly _socketActivity As New ConcurrentDictionary(Of ClientWebSocket, DateTime)()
     Private _cts As CancellationTokenSource
-    Private _receiveTask As Task
     Private _supervisorTask As Task
     Private _symbols As List(Of String)
     Private _klineIntervals As List(Of String)
-    Private _lastMessageUtc As DateTime
     Private _lastConnectedUtc As DateTime
     Private _reconnectCount As Integer
 
     Public ReadOnly Property LastMessageUtc As DateTime
         Get
-            Return _lastMessageUtc
+            Dim sockets = _sockets
+            If sockets.Length = 0 Then Return DateTime.MinValue
+            Return sockets.Min(Function(socket) _socketActivity.GetValueOrDefault(socket, DateTime.MinValue))
         End Get
     End Property
 
@@ -59,7 +60,8 @@ Public Class BinanceWebSocket
 
     Public ReadOnly Property IsConnected As Boolean
         Get
-            Return _socket IsNot Nothing AndAlso _socket.State = WebSocketState.Open
+            Dim sockets = _sockets
+            Return sockets.Length > 0 AndAlso sockets.All(Function(socket) socket.State = WebSocketState.Open)
         End Get
     End Property
 
@@ -122,7 +124,6 @@ Public Class BinanceWebSocket
         _symbols = normalized
         _klineIntervals = intervals
         _cts = New CancellationTokenSource()
-        _lastMessageUtc = DateTime.MinValue
         _lastConnectedUtc = DateTime.MinValue
         _reconnectCount = 0
         _executionSnapshots.Clear()
@@ -146,24 +147,32 @@ Public Class BinanceWebSocket
 
         While Not token.IsCancellationRequested
             Dim connectedAt As DateTime = DateTime.MinValue
+            Dim sockets As ClientWebSocket() = Array.Empty(Of ClientWebSocket)()
+            Dim receivers As Task() = Array.Empty(Of Task)()
 
             Try
 
-                Await ConnectOnceAsync(token)
+                ' Mantém o URL curto e cada conexão abaixo do limite de streams.
+                Dim groups = _symbols.Chunk(32).ToArray()
+                sockets = groups.Select(Function(group) CreateSocket()).ToArray()
+                _sockets = sockets
+                _executionSnapshots.Clear()
+                Await Task.WhenAll(sockets.Select(Function(socket, index) socket.ConnectAsync(
+                    New Uri(BuildCombinedStreamUrl(groups(index))), token)))
 
                 If _lastConnectedUtc <> DateTime.MinValue Then
                     _reconnectCount += 1
                 End If
                 connectedAt = DateTime.UtcNow
                 _lastConnectedUtc = connectedAt
-                _lastMessageUtc = DateTime.MinValue
                 RaiseEvent ConnectionStateChanged(
                     True,
                     $"Binance WebSocket conectado: {_symbols.Count} símbolos" &
                     If(_reconnectCount > 0, $" (reconexão {_reconnectCount})", String.Empty) & ".")
 
-                _receiveTask = ReceiveLoopAsync(token)
-                Await _receiveTask
+                receivers = sockets.Select(Function(socket) ReceiveLoopAsync(socket, token)).ToArray()
+                Dim finished = Await Task.WhenAny(receivers)
+                Await finished
 
                 If Not token.IsCancellationRequested Then
                     RaiseEvent ConnectionStateChanged(
@@ -181,10 +190,12 @@ Public Class BinanceWebSocket
                     RaiseEvent ConnectionStateChanged(
                         False,
                         "Binance WebSocket: " & ex.Message)
-                    Select Case _socket?.HttpStatusCode
+                    Dim failure = sockets.Select(Function(socket) socket.HttpStatusCode).
+                        FirstOrDefault(Function(code) CInt(code) >= 400)
+                    Select Case failure
                         Case HttpStatusCode.Forbidden, HttpStatusCode.Unauthorized, CType(451, HttpStatusCode)
                             RaiseEvent ConnectionAttentionRequired(
-                                $"Binance Spot WebSocket (HTTP {CInt(_socket.HttpStatusCode)}). Verifique se a rede ou a região permite acesso ao mercado público da Binance.")
+                                $"Binance Spot WebSocket (HTTP {CInt(failure)}). Verifique se a rede ou a região permite acesso ao mercado público da Binance.")
                         Case HttpStatusCode.RequestUriTooLong
                             RaiseEvent ConnectionAttentionRequired(
                                 "Binance Spot WebSocket (HTTP 414). Reduza o máximo de ativos no universo do TradeBot.")
@@ -193,10 +204,18 @@ Public Class BinanceWebSocket
 
             Finally
 
-                CloseCurrentSocket()
-                _receiveTask = Nothing
+                CloseSockets(sockets)
+                If Object.ReferenceEquals(_sockets, sockets) Then _sockets = Array.Empty(Of ClientWebSocket)()
 
             End Try
+
+            If receivers.Length > 0 Then
+                Try
+                    Await Task.WhenAll(receivers)
+                Catch ex As Exception
+                    Debug.WriteLine("[BINANCE WS] Encerrando leitores: " & ex.Message)
+                End Try
+            End If
 
             If Not token.IsCancellationRequested Then
                 If connectedAt <> DateTime.MinValue AndAlso DateTime.UtcNow - connectedAt >= TimeSpan.FromMinutes(1) Then
@@ -218,28 +237,18 @@ Public Class BinanceWebSocket
     End Function
 
     Public Sub ReconnectIfSilent(nowUtc As DateTime, timeout As TimeSpan)
-        Dim socket = _socket
-        If socket Is Nothing OrElse socket.State <> WebSocketState.Open Then Return
-        Dim lastActivity = If(_lastMessageUtc = DateTime.MinValue, _lastConnectedUtc, _lastMessageUtc)
-        If nowUtc - lastActivity < timeout Then Return
-        socket.Abort()
+        For Each socket In _sockets
+            If socket.State <> WebSocketState.Open Then Continue For
+            Dim lastActivity = _socketActivity.GetValueOrDefault(socket, _lastConnectedUtc)
+            If nowUtc - lastActivity >= timeout Then socket.Abort()
+        Next
     End Sub
 
-    Private Async Function ConnectOnceAsync(token As CancellationToken) As Task
-
-        CloseCurrentSocket()
-
-        _executionSnapshots.Clear()
-        _socket = New ClientWebSocket()
-        _socket.Options.CollectHttpResponseDetails = True
-        _socket.Options.KeepAliveInterval = TimeSpan.FromSeconds(20)
-
-        Dim streamUrl As String = BuildCombinedStreamUrl(_symbols)
-
-        Debug.WriteLine("[BINANCE WS] Conectando: " & streamUrl)
-
-        Await _socket.ConnectAsync(New Uri(streamUrl), token)
-
+    Private Shared Function CreateSocket() As ClientWebSocket
+        Dim socket As New ClientWebSocket()
+        socket.Options.CollectHttpResponseDetails = True
+        socket.Options.KeepAliveInterval = TimeSpan.FromSeconds(20)
+        Return socket
     End Function
 
     Private Function BuildCombinedStreamUrl(symbols As IEnumerable(Of String)) As String
@@ -271,13 +280,11 @@ Public Class BinanceWebSocket
 
     End Function
 
-    Private Async Function ReceiveLoopAsync(token As CancellationToken) As Task
+    Private Async Function ReceiveLoopAsync(socket As ClientWebSocket, token As CancellationToken) As Task
 
         Dim buffer(8191) As Byte
 
-        While Not token.IsCancellationRequested AndAlso
-              _socket IsNot Nothing AndAlso
-              _socket.State = WebSocketState.Open
+        While Not token.IsCancellationRequested AndAlso socket.State = WebSocketState.Open
 
             Using ms As New IO.MemoryStream()
 
@@ -285,7 +292,7 @@ Public Class BinanceWebSocket
 
                 Do
 
-                    result = Await _socket.ReceiveAsync(
+                    result = Await socket.ReceiveAsync(
                         New ArraySegment(Of Byte)(buffer),
                         token)
 
@@ -301,6 +308,7 @@ Public Class BinanceWebSocket
 
                 Loop Until result.EndOfMessage
 
+                _socketActivity(socket) = DateTime.UtcNow
                 ProcessMessage(Encoding.UTF8.GetString(ms.ToArray()))
 
             End Using
@@ -314,8 +322,6 @@ Public Class BinanceWebSocket
         Try
 
             Using document As JsonDocument = JsonDocument.Parse(json)
-
-                _lastMessageUtc = DateTime.UtcNow
 
                 Dim root As JsonElement = document.RootElement
                 Dim data As JsonElement
@@ -464,7 +470,7 @@ Public Class BinanceWebSocket
                 Return
             End If
             Dim snapshot = New SpotBotExecutionSnapshot With {
-                .CapturedAtUtc = _lastMessageUtc,
+                .CapturedAtUtc = DateTime.UtcNow,
                 .BidPrice = bidPrice,
                 .AskPrice = askPrice,
                 .BidDepthQuote = bidDepthQuote,
@@ -525,6 +531,8 @@ Public Class BinanceWebSocket
     Private Shared Function NormalizeKlineInterval(value As String) As String
         If String.Equals(value?.Trim(), "1m", StringComparison.OrdinalIgnoreCase) Then Return "1m"
         If String.Equals(value?.Trim(), "5m", StringComparison.OrdinalIgnoreCase) Then Return "5m"
+        If String.Equals(value?.Trim(), "15m", StringComparison.OrdinalIgnoreCase) Then Return "15m"
+        If String.Equals(value?.Trim(), "1h", StringComparison.OrdinalIgnoreCase) Then Return "1h"
         If String.Equals(value?.Trim(), "1d", StringComparison.OrdinalIgnoreCase) Then Return "1d"
         If String.Equals(value?.Trim(), "4h", StringComparison.OrdinalIgnoreCase) Then Return "4h"
         Return String.Empty
@@ -560,25 +568,12 @@ Public Class BinanceWebSocket
 
     End Sub
 
-    Private Sub CloseCurrentSocket()
-
-        Dim socket As ClientWebSocket = _socket
-        _socket = Nothing
-
-        If socket IsNot Nothing Then
-
-            Try
-                socket.Abort()
-            Catch
-            End Try
-
-            Try
-                socket.Dispose()
-            Catch
-            End Try
-
-        End If
-
+    Private Sub CloseSockets(sockets As IEnumerable(Of ClientWebSocket))
+        For Each socket In sockets
+            Dim ignored As DateTime
+            _socketActivity.TryRemove(socket, ignored)
+            socket.Dispose()
+        Next
     End Sub
 
     Public Async Function StopAsync() As Task
@@ -593,7 +588,9 @@ Public Class BinanceWebSocket
             cts.Cancel()
         End If
 
-        CloseCurrentSocket()
+        Dim sockets = _sockets
+        _sockets = Array.Empty(Of ClientWebSocket)()
+        CloseSockets(sockets)
 
         If supervisor IsNot Nothing Then
 
@@ -604,10 +601,6 @@ Public Class BinanceWebSocket
             Catch
             End Try
 
-        End If
-
-        If _receiveTask IsNot Nothing Then
-            _receiveTask = Nothing
         End If
 
         If cts IsNot Nothing Then

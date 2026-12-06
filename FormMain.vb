@@ -96,6 +96,8 @@ Public Class FormMain
     Private _binancePaperWsConnectionKnown As Boolean
     Private _binancePaperWsConnected As Boolean
     Private _lastBinanceWsAttention As String
+    Private ReadOnly _spotBotCandleRecoveryRetry As New Dictionary(Of (String, String), DateTime)()
+    Private ReadOnly _spotBotHistoryRequests As New Threading.SemaphoreSlim(4)
     Private _spotBotConnectivityTimer As System.Windows.Forms.Timer
     Private _spotBotCheckpointTimer As System.Windows.Forms.Timer
     Private _catalogWarningShown As Boolean
@@ -2052,11 +2054,7 @@ BuildSpotBotGrid:
             SetDcaStatus($"Enviando DCA {exchange}: {purchase.Symbol} {purchase.QuoteAmount:0.00} USDT...", Color.Gold)
             Dim orderResponse As String
             If exchange = "GATE.IO" Then
-                orderResponse = Await _gateSpot.GATE_CreateSpotOrderAsync(
-                    symbol,
-                    "BUY",
-                    "MARKET",
-                    purchase.QuoteAmount)
+                orderResponse = Await _gateSpot.GATE_CreateSpotMarketBuyByQuoteAsync(symbol, purchase.QuoteAmount)
             Else
                 orderResponse = Await B.BINANCE_CreateSpotMarketBuyByQuoteAsync(
                     symbol,
@@ -6415,6 +6413,7 @@ BuildSpotBotGrid:
             End If
 
             Dim candleIntervals = _spotDca.GetRequiredCandleIntervals("BINANCE").ToList()
+            If monitorBitcoin Then candleIntervals.AddRange(_spotTradeBot.GetOfficialCandleIntervals())
             If monitorBitcoin AndAlso
                 (_spotTradeBot.Configuration.BitcoinFlushProtectionEnabled OrElse
                  _spotTradeBot.Configuration.BitcoinDailyProtectionEnabled OrElse
@@ -6934,15 +6933,52 @@ BuildSpotBotGrid:
     End Sub
 
     Private Sub BinanceWs_VolumeUpdated(symbol As String, price As Decimal, quoteVolume24h As Decimal)
-        If Me.InvokeRequired Then
-            Me.BeginInvoke(New Action(Of String, Decimal, Decimal)(AddressOf BinanceWs_VolumeUpdated), symbol, price, quoteVolume24h)
-            Return
-        End If
-
+        Dim observedAt = DateTime.UtcNow
         Dim executionSnapshot As SpotBotExecutionSnapshot = Nothing
         _binanceWs.TryGetExecutionSnapshot(symbol, executionSnapshot)
-        ProcessSpotBotPrice(symbol, price, quoteVolume24h, executionSnapshot)
+        If InvokeRequired Then
+            BeginInvoke(New MethodInvoker(Sub() ProcessBinanceTicker(symbol, price, quoteVolume24h, observedAt, executionSnapshot)))
+            Return
+        End If
+        ProcessBinanceTicker(symbol, price, quoteVolume24h, observedAt, executionSnapshot)
+    End Sub
+
+    Private Sub ProcessBinanceTicker(symbol As String, price As Decimal, quoteVolume24h As Decimal, observedAt As DateTime,
+                                     executionSnapshot As SpotBotExecutionSnapshot)
+        If _spotTradeBot.IsRunning AndAlso IsSpotBotUniverseSymbol(symbol) Then
+            _spotTradeBot.ProcessPrice(symbol, price, observedAt, quoteVolume24h, executionSnapshot)
+            RecoverMissingSpotBotCandles(symbol, observedAt)
+        ElseIf symbol = "BTC" AndAlso (_spotTradeBot.IsRunning OrElse _spotTradeBot.IsHandbrakeAwaitingRecovery) Then
+            RecoverMissingSpotBotCandles(symbol, observedAt)
+        End If
         _spotDca.ProcessPrice(symbol, price)
+    End Sub
+
+    Private Async Sub RecoverMissingSpotBotCandles(symbol As String, observedAt As DateTime)
+        ' Dá tempo ao evento de fechamento chegar antes de consultar o REST.
+        For Each interval In _spotTradeBot.GetMissingOfficialCandleIntervals(symbol, observedAt.AddSeconds(-3))
+            Dim key = (symbol, interval)
+            Dim nextAttempt As DateTime
+            If _spotBotCandleRecoveryRetry.TryGetValue(key, nextAttempt) AndAlso observedAt < nextAttempt Then Continue For
+            _spotBotCandleRecoveryRetry(key) = DateTime.MaxValue
+            Dim runId = _spotTradeBot.ActiveRunId
+            Await _spotBotHistoryRequests.WaitAsync()
+            Try
+                If IsDisposed OrElse Disposing OrElse _spotTradeBot.ActiveRunId <> runId OrElse
+                   (Not _spotTradeBot.IsRunning AndAlso Not _spotTradeBot.IsHandbrakeAwaitingRecovery) Then Continue For
+                Dim limit = Math.Min(1000, Math.Max(60, _spotTradeBot.Configuration.MaximumPriceHistory))
+                Dim candles = Await LoadSpotBotHistoricalCandlesAsync(symbol, interval, limit)
+                If _spotTradeBot.ActiveRunId = runId AndAlso
+                   (_spotTradeBot.IsRunning OrElse _spotTradeBot.IsHandbrakeAwaitingRecovery) Then
+                    _spotTradeBot.RecoverOfficialCandles(symbol, interval, candles)
+                End If
+            Catch ex As Exception
+                Debug.WriteLine($"[TRADEBOT] Falha recuperando candles {symbol} {interval}: {ex.Message}")
+            Finally
+                _spotBotHistoryRequests.Release()
+                _spotBotCandleRecoveryRetry(key) = DateTime.UtcNow.AddSeconds(30)
+            End Try
+        Next
     End Sub
 
     Private Sub BinanceWs_CandleUpdated(
@@ -6956,6 +6992,18 @@ BuildSpotBotGrid:
         volume As Decimal,
         isClosed As Boolean)
 
+        Dim observedAt = DateTime.UtcNow
+        If InvokeRequired Then
+            BeginInvoke(New MethodInvoker(Sub() ProcessBinanceCandle(symbol, interval, candleStartUtc, openPrice,
+                                                                    highPrice, lowPrice, closePrice, volume, isClosed, observedAt)))
+            Return
+        End If
+        ProcessBinanceCandle(symbol, interval, candleStartUtc, openPrice, highPrice, lowPrice, closePrice, volume, isClosed, observedAt)
+    End Sub
+
+    Private Sub ProcessBinanceCandle(symbol As String, interval As String, candleStartUtc As DateTime, openPrice As Decimal,
+                                     highPrice As Decimal, lowPrice As Decimal, closePrice As Decimal, volume As Decimal,
+                                     isClosed As Boolean, observedAt As DateTime)
         _spotDca.ProcessCandle(
             symbol,
             interval,
@@ -6967,24 +7015,16 @@ BuildSpotBotGrid:
             volume,
             isClosed)
 
-        If String.Equals(symbol, "BTC", StringComparison.OrdinalIgnoreCase) Then
-            Dim bitcoinWasBlocked = _spotTradeBot.IsBitcoinProtectionBlockingEntries
-            Dim protection = _spotTradeBot.ProcessBitcoinCandle(
-                interval,
-                candleStartUtc,
-                openPrice,
-                highPrice,
-                lowPrice,
-                closePrice,
-                volume,
-                isClosed)
-            Dim handbrakeResumed = String.Equals(interval?.Trim(), "1d", StringComparison.OrdinalIgnoreCase) AndAlso
-                                   isClosed AndAlso
-                                   _spotTradeBot.TryAutoResumeAfterBitcoinRecovery()
-            Dim bitcoinRecoveryConfirmed = String.Equals(interval?.Trim(), "1d", StringComparison.OrdinalIgnoreCase) AndAlso
-                                           isClosed AndAlso
-                                           bitcoinWasBlocked AndAlso
-                                           Not _spotTradeBot.IsBitcoinProtectionBlockingEntries
+        If Not isClosed Then Return
+        Dim isBitcoin = String.Equals(symbol, "BTC", StringComparison.OrdinalIgnoreCase)
+        If Not isBitcoin AndAlso (Not _spotTradeBot.IsRunning OrElse Not IsSpotBotUniverseSymbol(symbol)) Then Return
+        Dim bitcoinWasBlocked = isBitcoin AndAlso _spotTradeBot.IsBitcoinProtectionBlockingEntries
+        Dim awaitingHandbrake = isBitcoin AndAlso _spotTradeBot.IsHandbrakeAwaitingRecovery
+        Dim protection = _spotTradeBot.ProcessClosedCandle(symbol, interval, candleStartUtc, openPrice,
+                                                           highPrice, lowPrice, closePrice, volume, observedAt)
+        If isBitcoin Then
+            Dim handbrakeResumed = awaitingHandbrake AndAlso _spotTradeBot.IsRunning
+            Dim bitcoinRecoveryConfirmed = bitcoinWasBlocked AndAlso Not _spotTradeBot.IsBitcoinProtectionBlockingEntries
             If bitcoinRecoveryConfirmed Then
                 SchedulePendingSpotBotUniverseRefresh()
             End If
@@ -7007,20 +7047,6 @@ BuildSpotBotGrid:
                         End Sub))
             End If
         End If
-    End Sub
-
-    Private Sub ProcessSpotBotPrice(
-        symbol As String,
-        price As Decimal,
-        Optional quoteVolume24h As Decimal = 0D,
-        Optional executionSnapshot As SpotBotExecutionSnapshot = Nothing)
-        If Not _spotTradeBot.IsRunning Then Return
-        If Not IsSpotBotUniverseSymbol(symbol) Then Return
-        _spotTradeBot.ProcessPrice(
-            symbol,
-            price,
-            quoteVolume24h:=quoteVolume24h,
-            executionSnapshot:=executionSnapshot)
     End Sub
 
     Private Function IsSpotBotUniverseSymbol(symbol As String) As Boolean
@@ -8680,7 +8706,7 @@ BuildSpotBotGrid:
 
     Private Function TryGetFuturesOrderPrice(ByRef price As Decimal) As Boolean
         If _txtFuturesOrderPrice IsNot Nothing AndAlso
-           TryReadFuturesDecimal(_txtFuturesOrderPrice.Text, price) AndAlso
+           ManualOrderQuantity.TryRead(_txtFuturesOrderPrice.Text, price) AndAlso
            price > 0D Then
             Return True
         End If
@@ -8714,7 +8740,7 @@ BuildSpotBotGrid:
 
         Dim quantity As Decimal
         Dim price As Decimal
-        If Not TryReadFuturesDecimal(_txtFuturesOrderQuantity.Text, quantity) OrElse quantity <= 0D Then
+        If Not ManualOrderQuantity.TryRead(_txtFuturesOrderQuantity.Text, quantity) OrElse quantity <= 0D Then
             SetFuturesOrderInputText(_txtFuturesOrderNotional, String.Empty)
             Return
         End If
@@ -8736,7 +8762,7 @@ BuildSpotBotGrid:
 
         Dim notional As Decimal
         Dim price As Decimal
-        If Not TryReadFuturesDecimal(_txtFuturesOrderNotional.Text, notional) OrElse notional <= 0D OrElse
+        If Not ManualOrderQuantity.TryRead(_txtFuturesOrderNotional.Text, notional) OrElse notional <= 0D OrElse
            Not TryGetFuturesOrderPrice(price) Then
             SetFuturesOrderInputText(_txtFuturesOrderQuantity, String.Empty)
             Return
@@ -8744,7 +8770,7 @@ BuildSpotBotGrid:
 
         SetFuturesOrderInputText(
             _txtFuturesOrderQuantity,
-            FormatOrderQuantity(notional / price, CultureInfo.InvariantCulture))
+            ManualOrderQuantity.Format(notional / price))
     End Sub
 
     Private Sub UpdateFuturesOrderLinkedValue()
@@ -8768,7 +8794,6 @@ BuildSpotBotGrid:
 
     Private Sub FuturesOrderQuantityChanged(sender As Object, e As EventArgs)
         If _futuresOrderInputUpdating Then Return
-        LimitOrderQuantityInput(DirectCast(sender, TextBox), AddressOf SetFuturesOrderInputText)
         _futuresOrderInputMode = "Quantity"
         UpdateFuturesOrderNotional()
     End Sub
@@ -9298,6 +9323,7 @@ BuildSpotBotGrid:
         Dim orderType = _cbFuturesOrderType.Text.Trim().ToUpperInvariant()
         Dim leverage As Integer = 0
         Dim quantity As Decimal
+        Dim budget As Decimal?
         Dim price As Decimal
 
         If _cbFuturesOrderLeverage IsNot Nothing Then
@@ -9316,29 +9342,33 @@ BuildSpotBotGrid:
         End If
 
         If String.IsNullOrWhiteSpace(symbol) OrElse
-           Not TryReadFuturesDecimal(_txtFuturesOrderQuantity.Text, quantity) OrElse
-           quantity <= 0D Then
+           Not ReadManualOrderSize(_txtFuturesOrderQuantity.Text, _txtFuturesOrderNotional.Text,
+                                   _futuresOrderInputMode = "Notional", quantity, budget) Then
             MessageBox.Show("Informe uma quantidade válida.", "Ordem Futures", MessageBoxButtons.OK, MessageBoxIcon.Warning)
             Return
         End If
 
-        If Not TryReadFuturesDecimal(_txtFuturesOrderPrice.Text, price) OrElse price <= 0D Then
+        If Not ManualOrderQuantity.TryRead(_txtFuturesOrderPrice.Text, price) OrElse price <= 0D Then
             MessageBox.Show("Informe um preço limite válido.", "Ordem Futures", MessageBoxButtons.OK, MessageBoxIcon.Warning)
             Return
         End If
 
-        Dim leverageDetails = If(leverage > 0, $" com {leverage}x", String.Empty)
-        Dim details = $"{exchange} - {positionSide} {orderType} {quantity:0.########} {symbol} a ${price:0.########}{leverageDetails}"
-        If MessageBox.Show(
-               "Enviar esta ordem Futures?" & Environment.NewLine & details,
-               "Confirmar ordem",
-               MessageBoxButtons.YesNo,
-               MessageBoxIcon.Warning) <> DialogResult.Yes Then
+        If orderType <> "LIMIT" Then
+            MessageBox.Show("Somente ordens LIMIT estão disponíveis neste formulário.", "Ordem Futures", MessageBoxButtons.OK, MessageBoxIcon.Warning)
             Return
         End If
 
         Try
             _btAbrirFuturesOrder.Enabled = False
+            Dim rules = If(exchange = "GATE",
+                           Await _gateFutures.GATE_GetFuturesLimitQuantityRulesAsync(symbol),
+                           Await B.BINANCE_GetFuturesLimitQuantityRulesAsync(symbol))
+            quantity = ManualOrderQuantity.Validate(rules, quantity, budget, price)
+            Dim contracts As Long = If(exchange = "GATE", Decimal.ToInt64(quantity / rules.ContractMultiplier), 0L)
+            Dim leverageDetails = If(leverage > 0, $" com {leverage}x", String.Empty)
+            If Not ConfirmManualLimitOrder("Futures", exchange, positionSide, GetFuturesBaseAsset(symbol),
+                                           quantity, price, If(exchange = "GATE", CType(contracts, Long?), Nothing),
+                                           leverageDetails, AddressOf ShowManualOrderConfirmation) Then Return
             If leverage > 0 Then
                 If exchange = "GATE" Then
                     Await _gateFutures.GATE_SetFuturesLeverageAsync(symbol, leverage)
@@ -9348,7 +9378,7 @@ BuildSpotBotGrid:
                 _futuresLeverageBySymbol(FuturesProviderKey(exchange, symbol)) = leverage
             End If
             If exchange = "GATE" Then
-                Dim order = Await _gateFutures.GATE_CreateFuturesOrderAsync(symbol, positionSide, orderType, quantity, price)
+                Dim order = Await _gateFutures.GATE_CreateFuturesOrderByContractsAsync(symbol, positionSide, orderType, contracts, price)
                 If order.ExecutedQuantity > 0D Then GateFuturesPositionsUpdated()
             Else
                 Await B.BINANCE_CreateFuturesOrderAsync(symbol, positionSide, orderType, quantity, price)
@@ -9502,7 +9532,7 @@ BuildSpotBotGrid:
 
     Private Function TryGetSpotOrderPrice(ByRef price As Decimal) As Boolean
         If _txtSpotOrderPrice IsNot Nothing AndAlso
-           TryReadFuturesDecimal(_txtSpotOrderPrice.Text, price) AndAlso
+           ManualOrderQuantity.TryRead(_txtSpotOrderPrice.Text, price) AndAlso
            price > 0D Then
             Return True
         End If
@@ -9518,7 +9548,6 @@ BuildSpotBotGrid:
 
     Private Sub SpotOrderQuantityChanged(sender As Object, e As EventArgs)
         If _spotOrderInputUpdating Then Return
-        LimitOrderQuantityInput(DirectCast(sender, TextBox), AddressOf SetSpotOrderInputText)
         _spotOrderInputMode = "Quantity"
         UpdateSpotOrderLinkedValue()
     End Sub
@@ -9721,7 +9750,7 @@ BuildSpotBotGrid:
 
         Dim quantity As Decimal
         Dim price As Decimal
-        If Not TryReadFuturesDecimal(_txtSpotOrderQuantity.Text, quantity) OrElse quantity <= 0D OrElse
+        If Not ManualOrderQuantity.TryRead(_txtSpotOrderQuantity.Text, quantity) OrElse quantity <= 0D OrElse
            Not TryGetSpotOrderPrice(price) Then
             SetSpotOrderInputText(_txtSpotOrderNotional, String.Empty)
             Return
@@ -9741,7 +9770,7 @@ BuildSpotBotGrid:
 
         Dim notional As Decimal
         Dim price As Decimal
-        If Not TryReadFuturesDecimal(_txtSpotOrderNotional.Text, notional) OrElse notional <= 0D OrElse
+        If Not ManualOrderQuantity.TryRead(_txtSpotOrderNotional.Text, notional) OrElse notional <= 0D OrElse
            Not TryGetSpotOrderPrice(price) Then
             SetSpotOrderInputText(_txtSpotOrderQuantity, String.Empty)
             Return
@@ -9749,25 +9778,32 @@ BuildSpotBotGrid:
 
         SetSpotOrderInputText(
             _txtSpotOrderQuantity,
-            FormatOrderQuantity(notional / price, CultureInfo.InvariantCulture))
+            ManualOrderQuantity.Format(notional / price))
     End Sub
 
-    Private Shared Sub LimitOrderQuantityInput(textBox As TextBox, setText As Action(Of TextBox, String))
-        Dim value = textBox.Text.Trim()
-        Dim separator = Math.Max(value.LastIndexOf("."c), value.LastIndexOf(","c))
-        If (separator < 0 OrElse value.Length - separator <= 3) AndAlso
-           Not value.Contains("e", StringComparison.OrdinalIgnoreCase) Then Return
+    Private Shared Function ReadManualOrderSize(quantityText As String, notionalText As String,
+                                                useNotional As Boolean, ByRef quantity As Decimal,
+                                                ByRef budget As Decimal?) As Boolean
+        If useNotional Then
+            Dim value As Decimal
+            If Not ManualOrderQuantity.TryRead(notionalText, value) OrElse value <= 0D Then Return False
+            budget = value
+            Return True
+        End If
+        Return ManualOrderQuantity.TryRead(quantityText, quantity) AndAlso quantity > 0D
+    End Function
 
-        Dim quantity As Decimal
-        If Not TryReadFuturesDecimal(value, quantity) Then Return
-        Dim culture = If(value.Contains(","c), CultureInfo.GetCultureInfo("pt-BR"), CultureInfo.InvariantCulture)
-        Dim caret = textBox.SelectionStart
-        setText(textBox, FormatOrderQuantity(quantity, culture))
-        textBox.SelectionStart = Math.Min(caret, textBox.TextLength)
-    End Sub
+    Friend Shared Function ConfirmManualLimitOrder(market As String, exchange As String, side As String, asset As String,
+                                                   quantity As Decimal, price As Decimal, contracts As Long?,
+                                                   leverageDetails As String, confirm As Func(Of String, DialogResult)) As Boolean
+        Dim contractDetails = If(contracts.HasValue, $" ({contracts.GetValueOrDefault()} contratos)", String.Empty)
+        Dim details = $"{exchange} - {side} LIMIT {ManualOrderQuantity.Format(quantity)} {asset}{contractDetails} a ${ManualOrderQuantity.Format(price)}{leverageDetails}" &
+                      Environment.NewLine & $"Valor final: {ManualOrderQuantity.Format(quantity * price)} USDT"
+        Return confirm($"Enviar esta ordem {market}?" & Environment.NewLine & details) = DialogResult.Yes
+    End Function
 
-    Private Shared Function FormatOrderQuantity(quantity As Decimal, culture As CultureInfo) As String
-        Return Decimal.Round(quantity, 2, MidpointRounding.ToZero).ToString("0.00", culture)
+    Private Function ShowManualOrderConfirmation(message As String) As DialogResult
+        Return MessageBox.Show(Me, message, "Confirmar ordem", MessageBoxButtons.YesNo, MessageBoxIcon.Warning)
     End Function
 
     Private Sub UpdateSpotOrderLinkedValue()
@@ -9820,41 +9856,45 @@ BuildSpotBotGrid:
         Dim side = _cbSpotOrderSide.Text.Trim().ToUpperInvariant()
         Dim orderType = _cbSpotOrderType.Text.Trim().ToUpperInvariant()
         Dim quantity As Decimal
+        Dim budget As Decimal?
         Dim price As Decimal = 0D
 
         If String.IsNullOrWhiteSpace(symbol) OrElse
-           Not TryReadFuturesDecimal(_txtSpotOrderQuantity.Text, quantity) OrElse
-           quantity <= 0D Then
+           Not ReadManualOrderSize(_txtSpotOrderQuantity.Text, _txtSpotOrderNotional.Text,
+                                   _spotOrderInputMode = "Notional", quantity, budget) Then
             MessageBox.Show("Informe uma quantidade válida.", "Ordem Spot", MessageBoxButtons.OK, MessageBoxIcon.Warning)
             Return
         End If
 
         If orderType = "LIMIT" AndAlso
-           (Not TryReadFuturesDecimal(_txtSpotOrderPrice.Text, price) OrElse price <= 0D) Then
+           (Not ManualOrderQuantity.TryRead(_txtSpotOrderPrice.Text, price) OrElse price <= 0D) Then
             MessageBox.Show("Informe um preço limite válido.", "Ordem Spot", MessageBoxButtons.OK, MessageBoxIcon.Warning)
             Return
         End If
 
-        Dim details = $"{exchange} - {side} {orderType} {quantity:0.########} {symbol}"
-        If orderType = "LIMIT" Then
-            details &= $" a ${price:0.########}"
-        End If
-
-        If MessageBox.Show(
-               "Enviar esta ordem Spot?" & Environment.NewLine & details,
-               "Confirmar ordem",
-               MessageBoxButtons.YesNo,
-               MessageBoxIcon.Warning) <> DialogResult.Yes Then
+        If orderType <> "LIMIT" Then
+            MessageBox.Show("Somente ordens LIMIT estão disponíveis neste formulário.", "Ordem Spot", MessageBoxButtons.OK, MessageBoxIcon.Warning)
             Return
         End If
 
         Try
             _btAbrirSpotOrder.Enabled = False
+            Dim filters As BinanceSpotSymbolFilters = Nothing
+            Dim rules As ManualOrderQuantityRules
+            If exchange = "GATE.IO" Then
+                rules = Await _gateSpot.GATE_GetSpotLimitQuantityRulesAsync(symbol, side)
+            Else
+                filters = Await B.BINANCE_GetSpotSymbolFiltersAsync(symbol, includeManualRules:=True)
+                rules = filters?.LimitQuantityRules
+            End If
+            quantity = ManualOrderQuantity.Validate(rules, quantity, budget, price)
+            If Not ConfirmManualLimitOrder("Spot", exchange, side, GetSpotBaseAsset(symbol), quantity, price,
+                                           Nothing, String.Empty, AddressOf ShowManualOrderConfirmation) Then Return
             Dim orderResponse As String
             If exchange = "GATE.IO" Then
                 orderResponse = Await _gateSpot.GATE_CreateSpotOrderAsync(symbol, side, orderType, quantity, price)
             Else
-                orderResponse = Await B.BINANCE_CreateSpotOrderAsync(symbol, side, orderType, quantity, price)
+                orderResponse = Await B.BINANCE_CreateSpotOrderAsync(symbol, side, orderType, quantity, price, confirmedFilters:=filters)
             End If
             Dim filledPriceFallback = price
             If filledPriceFallback <= 0D Then

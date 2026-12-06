@@ -744,6 +744,8 @@ Public NotInheritable Class SpotBotOrderIntentDeduplicator
 End Class
 
 Public NotInheritable Class SpotBotBacktestOptions
+    ' Volume de cotação do ticker registrado no instante do evento, quando disponível.
+    Friend Property ReadQuoteVolume24h As Func(Of String, DateTime, Decimal)
     Friend Property ReadGridStopTrades As Func(Of String, DateTime, IReadOnlyList(Of SpotBotPricePoint))
     Friend Property ExecutionBookReplay As SpotBotExecutionBookReplay
     Public Property PathMode As SpotBotBacktestPathMode = SpotBotBacktestPathMode.ConservativeLong

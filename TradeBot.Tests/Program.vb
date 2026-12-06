@@ -5,14 +5,20 @@ Imports System.IO
 Imports System.Reflection
 Imports System.Runtime.CompilerServices
 Imports System.Text.Json
+Imports System.Windows.Forms
 Imports Microsoft.Data.Sqlite
+Imports Newtonsoft.Json.Linq
 Imports PortfolioCripto
 
     Module Program
         Private _failures As New List(Of String)()
 
+        <STAThread>
         Sub Main()
             Run("ExecutionSnapshot.HasBook", AddressOf TestExecutionSnapshot)
+            Run("ManualOrderQuantityRules", AddressOf TestManualOrderQuantityRules)
+            Run("SpotMarketBuyUsesQuoteAmount", AddressOf TestSpotMarketBuyUsesQuoteAmount)
+            Run("WinFormsManualOrderQuantityAndConfirmation", AddressOf TestWinFormsManualQuantity)
             Run("MarketDataAvailabilityGate", AddressOf TestMarketDataAvailabilityGate)
             Run("BacktestAcceptsExecutionConstraints", AddressOf TestBacktestAcceptsExecutionConstraints)
             Run("RestartExecutionSettingsRoundTrip", AddressOf TestRestartExecutionSettingsRoundTrip)
@@ -22,6 +28,7 @@ Imports PortfolioCripto
             Run("EmergencyRecoveryRequiresClosedCandle", AddressOf TestEmergencyRecovery)
             Run("DelayedExitUsesOwnSymbol", AddressOf TestDelayedExitUsesOwnSymbol)
             Run("ReplayOrdersMultiAssetTicks", AddressOf TestReplayOrdersMultiAssetTicks)
+            Run("PaperAndReplayShareClosedCandles", AddressOf TestPaperAndReplayClosedCandles)
             Run("BinancePartialBook", AddressOf TestBinancePartialBook)
             Run("ExecutionBookReplayIsCausal", AddressOf TestExecutionBookReplayIsCausal)
             Run("WalkForwardSeparatesCarriedTrades", AddressOf TestWalkForwardSeparatesCarriedTrades)
@@ -43,6 +50,110 @@ Imports PortfolioCripto
             End If
 
             Console.WriteLine("TradeBot self-tests: OK")
+        End Sub
+
+        Private Sub TestManualOrderQuantityRules()
+            Dim quantity As Decimal
+            Assert(ManualOrderQuantity.TryRead("0,001", quantity) AndAlso quantity = 0.001D, "vírgula decimal")
+            Assert(ManualOrderQuantity.TryRead("0.001", quantity) AndAlso quantity = 0.001D, "ponto decimal")
+            Assert(Not ManualOrderQuantity.TryRead("1.234,56", quantity) AndAlso
+                   Not ManualOrderQuantity.TryRead("1,234.56", quantity), "separador de milhar aceito")
+            Assert(Not ManualOrderQuantity.TryRead("0.00100000000000000000000000001", quantity),
+                   "entrada manual arredondada pelo Decimal")
+            Assert(ManualOrderQuantity.Format(0.001D) = "0.001", "formatação perdeu a quantidade")
+
+            Dim btcRules = ManualOrderQuantityRules.FromBinanceLimit(Newtonsoft.Json.Linq.JObject.Parse(
+                "{""status"":""TRADING"",""orderTypes"":[""LIMIT""],""filters"":[{""filterType"":""LOT_SIZE"",""stepSize"":""0.0001"",""minQty"":""0.0001"",""maxQty"":""10""},{""filterType"":""NOTIONAL"",""minNotional"":""5"",""maxNotional"":""500000""}]}"))
+            Dim secondPair = Gateio.ParseSpotLimitQuantityRules(Newtonsoft.Json.Linq.JObject.Parse(
+                "{""trade_status"":""tradable"",""amount_precision"":2,""min_base_amount"":""0.01"",""min_quote_amount"":""1""}"), "BUY")
+            Assert(ManualOrderQuantity.Validate(btcRules, 0.001D, Nothing, 50000D) = 0.001D, "ordem BTC digitada")
+            Assert(ManualOrderQuantity.Validate(btcRules, 0D, 50D, 50000D) = 0.001D, "USDT virou zero")
+            Assert(ManualOrderQuantity.Validate(btcRules, 0D, 54D, 50000D) = 0.001D, "passo do primeiro par")
+            Assert(ManualOrderQuantity.Validate(secondPair, 0D, 54D, 300D) = 0.18D AndAlso
+                   ManualOrderQuantity.Validate(secondPair, 0D, 54D, 310D) = 0.17D, "passo do segundo par")
+
+            Dim contracts = GateFutures.ParseFuturesLimitQuantityRules(Newtonsoft.Json.Linq.JObject.Parse(
+                "{""status"":""trading"",""in_delisting"":false,""quanto_multiplier"":""0.001"",""order_size_min"":""1.1"",""order_size_max"":""10.9""}"))
+            Dim baseAmount = ManualOrderQuantity.Validate(contracts, 0D, 125D, 50000D)
+            Assert(baseAmount = 0.002D AndAlso baseAmount / contracts.ContractMultiplier = 2D, "conversão para contratos")
+            Assert(ManualOrderQuantity.Validate(btcRules, 0.0011D, Nothing, 50000D) = 0.0011D, "quantidade manual mudou")
+            AssertOrderRejected(Sub() ManualOrderQuantity.Validate(btcRules, 0.00115D, Nothing, 50000D), "múltipla")
+            AssertOrderRejected(Sub() ManualOrderQuantity.Validate(contracts, 0.001D, Nothing, 50000D), "inferior")
+            AssertOrderRejected(Sub() ManualOrderQuantity.Validate(btcRules, 0D, 1D, 50000D), "passo mínimo")
+            AssertOrderRejected(Sub() ManualOrderQuantity.Validate(btcRules, 0.0001D, Nothing, 100D), "inferior ao mínimo")
+            AssertOrderRejected(Sub() ManualOrderQuantity.Validate(Nothing, 0.001D, Nothing, 50000D), "indisponíveis")
+        End Sub
+
+        Private Sub TestSpotMarketBuyUsesQuoteAmount()
+            Dim binanceInfo = JObject.Parse(
+                "{""status"":""TRADING"",""orderTypes"":[""MARKET""],""quoteOrderQtyMarketAllowed"":true,""quoteAssetPrecision"":8," &
+                """filters"":[{""filterType"":""LOT_SIZE"",""minQty"":""30""},{""filterType"":""MARKET_LOT_SIZE"",""minQty"":""20""}," &
+                "{""filterType"":""MIN_NOTIONAL"",""minNotional"":""50"",""applyToMarket"":false}," &
+                "{""filterType"":""NOTIONAL"",""minNotional"":""5"",""maxNotional"":""40"",""applyMinToMarket"":true,""applyMaxToMarket"":true}]}")
+            Dim request = SpotMarketBuyQuantity.BinanceParameters("BTCUSDT", binanceInfo, 10.12345678D)
+            Assert(request.Contains("&quoteOrderQty=10.12345678&", StringComparison.Ordinal) AndAlso
+                   Not request.Contains("&quantity=", StringComparison.Ordinal), "Binance deve receber o orçamento em USDT")
+            AssertOrderRejected(Sub() SpotMarketBuyQuantity.BinanceParameters("BTCUSDT", binanceInfo, 4D), "inferior ao mínimo")
+            AssertOrderRejected(Sub() SpotMarketBuyQuantity.BinanceParameters("BTCUSDT", binanceInfo, 41D), "excede o máximo")
+            AssertOrderRejected(Sub() SpotMarketBuyQuantity.BinanceParameters("BTCUSDT", binanceInfo, 10.123456789D), "casas decimais")
+            AssertOrderRejected(Sub() SpotMarketBuyQuantity.BinanceParameters("BTCUSDT", Nothing, 10D), "indisponíveis")
+            binanceInfo("quoteOrderQtyMarketAllowed") = False
+            AssertOrderRejected(Sub() SpotMarketBuyQuantity.BinanceParameters("BTCUSDT", binanceInfo, 10D), "indisponíveis")
+
+            Dim gateInfo = JObject.Parse(
+                "{""trade_status"":""tradable"",""amount_precision"":3,""min_quote_amount"":""5"",""market_order_max_money"":""40""}")
+            Dim payload = SpotMarketBuyQuantity.GatePayload("BTC_USDT", gateInfo, 10.123456789D)
+            Assert(CStr(payload("amount")) = "10.123456789" AndAlso CStr(payload("type")) = "market" AndAlso
+                   payload("price") Is Nothing, "Gate deve receber o orçamento sem truncar pela precisão do ativo")
+            AssertOrderRejected(Sub() SpotMarketBuyQuantity.GatePayload("BTC_USDT", gateInfo, 4D), "inferior ao mínimo")
+            AssertOrderRejected(Sub() SpotMarketBuyQuantity.GatePayload("BTC_USDT", gateInfo, 41D), "excede o máximo")
+            AssertOrderRejected(Sub() SpotMarketBuyQuantity.GatePayload("BTC_USDT", Nothing, 10D), "indisponíveis")
+        End Sub
+
+        Private Sub TestWinFormsManualQuantity()
+            ' Exercita os eventos reais dos TextBox com formulário isolado.
+            ' Sem carregar o FormMain, sem banco, WebSockets ou corretoras.
+            Dim form = DirectCast(RuntimeHelpers.GetUninitializedObject(GetType(FormMain)), FormMain)
+            Dim formType = GetType(FormMain)
+            For Each market In {"Spot", "Futures"}
+                Using qty As New TextBox(), price As New TextBox(), notional As New TextBox()
+                    formType.GetField($"_txt{market}OrderQuantity", PrivateInstance).SetValue(form, qty)
+                    formType.GetField($"_txt{market}OrderPrice", PrivateInstance).SetValue(form, price)
+                    formType.GetField($"_txt{market}OrderNotional", PrivateInstance).SetValue(form, notional)
+                    Dim changed = formType.GetMethod($"{market}OrderQuantityChanged", PrivateInstance)
+                    AddHandler qty.TextChanged, Sub(sender, args) changed.Invoke(form, {sender, args})
+                    price.Text = "50000"
+                    qty.SelectedText = "0,001"
+                    Assert(qty.Text = "0,001" AndAlso notional.Text = "50.00", $"{market} perdeu a quantidade do TextBox")
+
+                    Dim quantity As Decimal
+                    Assert(ManualOrderQuantity.TryRead(qty.Text, quantity), "quantidade do formulário é inválida")
+                    Dim rules As New ManualOrderQuantityRules With {.StepSize = 0.0001D, .ContractMultiplier = 0.0001D}
+                    Dim finalQuantity = ManualOrderQuantity.Validate(rules, quantity, Nothing, 50000D)
+                    Dim contracts As Long? = If(market = "Futures", CType(Decimal.ToInt64(finalQuantity / rules.ContractMultiplier), Long?), Nothing)
+                    Dim confirmation As String = Nothing
+                    Dim approved = FormMain.ConfirmManualLimitOrder(market, If(contracts.HasValue, "GATE", "BINANCE"),
+                                                                     If(contracts.HasValue, "LONG", "BUY"),
+                                                                     "BTC", finalQuantity, 50000D, contracts, String.Empty,
+                        Function(message)
+                            confirmation = message
+                            Return DialogResult.No
+                        End Function)
+                    Assert(Not approved AndAlso confirmation.Contains("0.001 BTC", StringComparison.Ordinal) AndAlso
+                           confirmation.Contains("50 USDT", StringComparison.Ordinal), $"{market} mostrou quantidade incorreta")
+                    Assert(Not contracts.HasValue OrElse confirmation.Contains("(10 contratos)", StringComparison.Ordinal),
+                           "confirmação da Gate Futures não mostrou o número de contratos")
+                End Using
+            Next
+        End Sub
+
+        Private Sub AssertOrderRejected(validate As Action, expectedMessage As String)
+            Try
+                validate()
+            Catch ex As Exception When ex.Message.Contains(expectedMessage, StringComparison.OrdinalIgnoreCase)
+                Return
+            End Try
+            Throw New InvalidOperationException($"A ordem deveria ser bloqueada por {expectedMessage}.")
         End Sub
 
         Private Sub Run(name As String, test As Action)
@@ -423,6 +534,116 @@ Imports PortfolioCripto
                    "a parcial deveria proteger as 50 unidades restantes")
         End Sub
 
+        Private NotInheritable Class CandleVolumeProbe
+            Implements ISpotBotStrategy
+
+            Public Property Observed As New List(Of (DateTime, Decimal))()
+
+            Public ReadOnly Property Kind As SpotBotStrategyKind Implements ISpotBotStrategy.Kind
+                Get
+                    Return SpotBotStrategyKind.Rsi
+                End Get
+            End Property
+
+            Public Function Evaluate(symbol As String, prices As IReadOnlyList(Of SpotBotPricePoint),
+                                     configuration As SpotBotConfiguration) As SpotBotStrategySignal Implements ISpotBotStrategy.Evaluate
+                If prices.Count = 0 Then Return Nothing
+                Dim last = prices(prices.Count - 1)
+                Observed.Add((last.TimestampUtc, last.Volume))
+                Return New SpotBotStrategySignal With {
+                    .Strategy = Kind, .Direction = SpotBotSignalDirection.Buy,
+                    .StopPrice = 98D, .TakeProfitPrice = 150D, .Confidence = 1D}
+            End Function
+        End Class
+
+        Private Function CreateCandleFeedProbe(strategy As CandleVolumeProbe) As SpotTradeBotEngine
+            Dim engine As New SpotTradeBotEngine(persistRuns:=False)
+            engine.RegisterStrategy(strategy)
+            engine.SetStrategyEnabled(strategy.Kind, True)
+            With engine.Configuration
+                .RiskBrakeEnabled = False
+                .BitcoinFlushProtectionEnabled = False
+                .BitcoinDailyProtectionEnabled = False
+                .BitcoinCrisisProtectionEnabled = False
+                .GridV2BtcMildDeclineEnabled = False
+                .BreakEvenEnabled = False
+                .TrailingStopEnabled = False
+                .Cooldown = TimeSpan.Zero
+                .RequiredConfirmations = 1
+                .PostExitCooldownMinutes = 0D
+                .SimulationSlippagePercent = 0D
+                .SimulationDynamicSlippageEnabled = False
+                .SimulationFeeRate = 0.001D
+            End With
+            Return engine
+        End Function
+
+        Private Sub TestPaperAndReplayClosedCandles()
+            Dim start As New DateTime(2026, 11, 23, 1, 0, 0, DateTimeKind.Utc)
+            Dim official As New SpotBotBacktestCandle With {
+                .Symbol = "PENDLE", .TimestampUtc = start, .Open = 100D, .High = 100D, .Low = 100D, .Close = 100D, .Volume = 7D}
+            Dim duplicate As New SpotBotBacktestCandle With {
+                .Symbol = "PENDLEUSDT", .TimestampUtc = start, .Open = 100D, .High = 100D, .Low = 100D, .Close = 100D, .Volume = 7000D}
+            Dim afterGap As New SpotBotBacktestCandle With {
+                .Symbol = "PENDLE", .TimestampUtc = start.AddMinutes(2), .Open = 100D, .High = 100D, .Low = 96D, .Close = 99D, .Volume = 19D}
+            Dim csv = Path.GetTempFileName()
+            Try
+                File.WriteAllLines(csv, {"Symbol;CapturedAtUtc;BidPrice;AskPrice;BidDepthQuote;AskDepthQuote",
+                    "PENDLE;2026-11-23T01:00:59Z;99.9;100.1;10000;10000",
+                    "PENDLE;2026-11-23T01:02:14Z;95.9;96.1;10000;10000"})
+                Dim book = SpotBotExecutionBookReplay.Load(csv)
+                Dim paperStrategy As New CandleVolumeProbe()
+                Dim replayStrategy As New CandleVolumeProbe()
+                Dim paper = CreateCandleFeedProbe(paperStrategy)
+                Dim replay = CreateCandleFeedProbe(replayStrategy)
+                Dim paperSignals As New List(Of (DateTime, SpotBotSignalDirection, Decimal))()
+                Dim replaySignals As New List(Of (DateTime, SpotBotSignalDirection, Decimal))()
+                AddHandler paper.SignalGenerated, Sub(sender, e) paperSignals.Add((e.Signal.TimestampUtc, e.Signal.Direction, e.Signal.Price))
+                AddHandler replay.SignalGenerated, Sub(sender, e) replaySignals.Add((e.Signal.TimestampUtc, e.Signal.Direction, e.Signal.Price))
+                Dim paperTrades As New List(Of SpotBotSimulationTrade)()
+                paper.Start()
+                paper.ProcessClosedCandle("PENDLE", "1m", start, 100D, 100D, 100D, 100D, 777D, start.AddSeconds(59))
+                For Each candle In {official, afterGap}
+                    For Each tick In {(0, candle.Open), (15, candle.Low), (30, candle.High), (60, candle.Close)}
+                        Dim at = candle.TimestampUtc.AddSeconds(tick.Item1)
+                        If tick.Item1 = 60 Then
+                            paper.ProcessClosedCandle("PENDLE", "1m", candle.TimestampUtc, candle.Open, candle.High, candle.Low, candle.Close, candle.Volume, at)
+                            If candle Is official Then
+                                paper.ProcessClosedCandle("PENDLEUSDT", "1m", start, 100D, 100D, 100D, 100D, duplicate.Volume, at)
+                            End If
+                        End If
+                        paper.ProcessPrice("PENDLE", tick.Item2, at, quoteVolume24h:=900000D, executionSnapshot:=book.FindSnapshot("PENDLE", at))
+                        paperTrades.AddRange(paper.GetLastCompletedTrades())
+                    Next
+                Next
+
+                Dim result = replay.RunDeterministicBacktest({official, duplicate, afterGap}, New SpotBotBacktestOptions With {
+                    .StopAtEnd = False, .DynamicSlippageEnabled = False, .ExecutionBookReplay = book,
+                    .ReadQuoteVolume24h = Function(symbol, timestamp) 900000D})
+                Dim snapshot = paper.GetSimulationSnapshot()
+                Assert(result.CandlesProcessed = 2 AndAlso paperStrategy.Observed.SequenceEqual(replayStrategy.Observed),
+                       "paper e replay diferem na sequência de fechamentos")
+                Assert(paperStrategy.Observed.Select(Function(item) item.Item2).Distinct().SequenceEqual({7D, 19D}),
+                       "volume do candle antecipado, duplicado ou substituído pelo volume de 24h")
+                Assert(paperSignals.Count = 1 AndAlso paperSignals.SequenceEqual(replaySignals) AndAlso paperSignals(0).Item3 = 100.1D,
+                       $"entrada divergente ou executada antes do fechamento: paper={String.Join(", ", paperSignals)} replay={String.Join(", ", replaySignals)}")
+                Assert(snapshot.GridEntryDiagnostics("Lacuna em candles") = result.Snapshot.GridEntryDiagnostics("Lacuna em candles"),
+                       "bloqueio da lacuna divergiu")
+                Dim trade = paperTrades.Single()
+                Dim replayTrade = result.Trades.Single()
+                Assert(trade.ExitReason = "SL" AndAlso trade.ExitPrice = 95.9D AndAlso trade.Pnl = replayTrade.Pnl AndAlso
+                       trade.ClosedAtUtc = replayTrade.ClosedAtUtc AndAlso snapshot.QuoteBalance = result.Snapshot.QuoteBalance,
+                       "o stop durante a lacuna ou o saldo final divergiram")
+
+                paper.ProcessClosedCandle("PENDLE", "1m", start.AddMinutes(1), 100D, 100D, 100D, 100D, 11D, start.AddMinutes(3))
+                paper.ProcessPrice("PENDLE", 99D, start.AddMinutes(3).AddSeconds(1), quoteVolume24h:=900000D)
+                Assert(paper.GetOpenPositions().Count = 1 AndAlso paperStrategy.Observed.Last().Item2 = 19D,
+                       "a reposição da lacuna não liberou a entrada ou misturou o volume de 24h")
+            Finally
+                File.Delete(csv)
+            End Try
+        End Sub
+
         Private Sub TestHistoricalBitcoinFlushUsesReplayClock()
             Dim engine As New SpotTradeBotEngine(persistRuns:=False)
             engine.SetStrategyEnabled(SpotBotStrategyKind.BaseOriginalProtected, True)
@@ -437,7 +658,7 @@ Imports PortfolioCripto
                 .IsClosed = True}).ToList()
             engine.RunDeterministicBacktest(candles)
             Dim pauseUntil = CDate(GetType(SpotTradeBotEngine).GetField("_bitcoinFlushPausedUntilUtc", PrivateInstance).GetValue(engine))
-            Assert(pauseUntil = start.AddMinutes(61).AddTicks(-1), $"vencimento histórico incorreto: {pauseUntil:O}")
+            Assert(pauseUntil = start.AddMinutes(61), $"vencimento histórico incorreto: {pauseUntil:O}")
             Dim isBlocked = GetType(SpotTradeBotEngine).GetMethod("IsBitcoinProtectionBlockingEntriesLocked", PrivateInstance)
             Assert(CBool(isBlocked.Invoke(engine, {pauseUntil.AddSeconds(-1)})), "o flush deveria pausar novas entradas")
             Assert(Not CBool(isBlocked.Invoke(engine, {pauseUntil})), "um flush comum não deve ficar preso esperando confirmação diária")

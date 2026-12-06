@@ -208,7 +208,13 @@ Public Class GateFutures
         price As Decimal) As Task(Of BinanceFuturesOrder)
         Dim contract = ToContract(symbol)
         Dim multiplier = Await GetContractMultiplierAsync(contract)
-        Dim sizeContracts As Long = ToGateContractSize(quantity, multiplier)
+        Return Await GATE_CreateFuturesOrderByContractsAsync(symbol, positionSide, orderType, ToGateContractSize(quantity, multiplier), price)
+    End Function
+
+    Friend Async Function GATE_CreateFuturesOrderByContractsAsync(
+        symbol As String, positionSide As String, orderType As String,
+        sizeContracts As Long, price As Decimal) As Task(Of BinanceFuturesOrder)
+        Dim contract = ToContract(symbol)
         If String.Equals(positionSide, "SHORT", StringComparison.OrdinalIgnoreCase) Then sizeContracts = -Math.Abs(sizeContracts) Else sizeContracts = Math.Abs(sizeContracts)
 
         Dim isMarket = String.Equals(orderType, "MARKET", StringComparison.OrdinalIgnoreCase)
@@ -220,6 +226,28 @@ Public Class GateFutures
         }
         Dim raw = Await SendSignedAsync(HttpMethod.Post, "/futures/usdt/orders", String.Empty, body.ToString(Newtonsoft.Json.Formatting.None))
         Return ParseCreatedOrder(JObject.Parse(raw), contract, sizeContracts, price, orderType)
+    End Function
+
+    Friend Async Function GATE_GetFuturesLimitQuantityRulesAsync(symbol As String) As Task(Of ManualOrderQuantityRules)
+        Dim data = Await GetContractInfoAsync(ToContract(symbol), decimalSizes:=True)
+        Return ParseFuturesLimitQuantityRules(data)
+    End Function
+
+    Friend Shared Function ParseFuturesLimitQuantityRules(data As JObject) As ManualOrderQuantityRules
+        If CStr(data("status")) <> "trading" OrElse String.Equals(CStr(data("in_delisting")), "true", StringComparison.OrdinalIgnoreCase) Then Return Nothing
+        Dim multiplier = ManualOrderQuantity.ReadRule(data, "quanto_multiplier")
+        If multiplier <= 0D Then Return Nothing
+
+        ' A ordem usa o campo inteiro size. Metadados decimais evitam perder
+        ' a parte fracionária do limite antes de convertê-lo para contratos inteiros.
+        Dim minContracts = Math.Max(1D, Decimal.Ceiling(ManualOrderQuantity.ReadRule(data, "order_size_min")))
+        Dim maxContracts = Math.Min(CDec(Long.MaxValue), Decimal.Floor(ManualOrderQuantity.ReadRule(data, "order_size_max")))
+        If maxContracts < minContracts Then Return Nothing
+        Return New ManualOrderQuantityRules With {
+            .ContractMultiplier = multiplier,
+            .StepSize = multiplier,
+            .MinQuantity = minContracts * multiplier,
+            .MaxQuantity = maxContracts * multiplier}
     End Function
 
     Public Async Function GATE_CancelFuturesOrderAsync(symbol As String, orderId As Long) As Task(Of Boolean)
@@ -328,8 +356,7 @@ Public Class GateFutures
         If _contractMultipliers.TryGetValue(contract, cached) Then Return cached
 
         Try
-            Dim raw = Await SendPublicAsync($"/futures/usdt/contracts/{Uri.EscapeDataString(contract)}")
-            Dim item = JObject.Parse(raw)
+            Dim item = Await GetContractInfoAsync(contract)
             Dim multiplier = ReadDecimal(item, "quanto_multiplier", "contract_size", "multiplier")
             If multiplier <= 0D Then multiplier = 1D
             _contractMultipliers(contract) = multiplier
@@ -338,6 +365,11 @@ Public Class GateFutures
             Debug.WriteLine($"[GATE FUTURES] Multiplicador indisponível para {contract}: {ex.Message}")
             Return 1D
         End Try
+    End Function
+
+    Private Shared Async Function GetContractInfoAsync(contract As String, Optional decimalSizes As Boolean = False) As Task(Of JObject)
+        Dim raw = Await SendPublicAsync($"/futures/usdt/contracts/{Uri.EscapeDataString(contract)}", decimalSizes)
+        Return JObject.Parse(raw)
     End Function
 
     Private Shared Function ParseCreatedOrder(item As JObject, contract As String, size As Decimal, price As Decimal, orderType As String) As BinanceFuturesOrder
@@ -394,11 +426,14 @@ Public Class GateFutures
         Return markPrice
     End Function
 
-    Private Shared Async Function SendPublicAsync(path As String) As Task(Of String)
-        Using response = Await Http.GetAsync(BaseUrl & path)
-            Dim body = Await response.Content.ReadAsStringAsync()
-            If Not response.IsSuccessStatusCode Then Throw New InvalidOperationException($"Gate Futures HTTP {CInt(response.StatusCode)}: {body}")
-            Return body
+    Private Shared Async Function SendPublicAsync(path As String, Optional decimalSizes As Boolean = False) As Task(Of String)
+        Using request As New HttpRequestMessage(HttpMethod.Get, BaseUrl & path)
+            If decimalSizes Then request.Headers.Add("X-Gate-Size-Decimal", "1")
+            Using response = Await Http.SendAsync(request)
+                Dim body = Await response.Content.ReadAsStringAsync()
+                If Not response.IsSuccessStatusCode Then Throw New InvalidOperationException($"Gate Futures HTTP {CInt(response.StatusCode)}: {body}")
+                Return body
+            End Using
         End Using
     End Function
 
